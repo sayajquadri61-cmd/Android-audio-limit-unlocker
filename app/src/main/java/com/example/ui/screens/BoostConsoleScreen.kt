@@ -566,8 +566,13 @@ private fun UsbDeviceHardwareCard(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
+                    val ratesSummary = if (device.supportedSampleRates.isNotEmpty()) {
+                        " • " + device.supportedSampleRates.joinToString("/") { rate ->
+                            if (rate % 1000 == 0) "${rate / 1000}k" else "${String.format("%.1f", rate / 1000f)}k"
+                        }
+                    } else ""
                     Text(
-                        text = "${device.uacVersion} • ${device.maxBitDepth}-bit • VID:${device.vendorId.toString(16)} PID:${device.productId.toString(16)}",
+                        text = "${device.uacVersion} • ${device.maxBitDepth}-bit$ratesSummary • VID:${device.vendorId.toString(16)} PID:${device.productId.toString(16)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -639,10 +644,10 @@ private fun UsbDeviceHardwareCard(
                     )
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        text = if (device.isKernelDriverLocked) {
-                            "Unlock Max Stream + HAL Headroom"
-                        } else {
-                            stringResource(R.string.usb_unlock_button)
+                        text = when {
+                            device.isHardwareUnlocked -> "Unlocked 0 dB (Re-run UAPP Unlocker)"
+                            device.isKernelDriverLocked -> "UAPP Unlock Hardware 0 dB"
+                            else -> stringResource(R.string.usb_unlock_button)
                         },
                     )
                 }

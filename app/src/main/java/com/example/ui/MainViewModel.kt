@@ -158,4 +158,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun previousTrack() {
         controller.directPlayer.previousTrack()
     }
+
+    fun setBrowserForegroundActive(active: Boolean) {
+        controller.setBrowserForegroundActive(active)
+    }
 }

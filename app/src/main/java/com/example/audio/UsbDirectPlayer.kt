@@ -33,7 +33,8 @@ import kotlin.math.roundToInt
 class UsbDirectPlayer(
     private val context: Context,
     private val routeMonitor: AudioRouteMonitor,
-    private val isSession0DspActive: () -> Boolean = { false },
+    private val usbController: UsbDacController,
+    private val onDirectPlaybackActive: (Boolean) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -43,6 +44,7 @@ class UsbDirectPlayer(
     private var playbackJob: Job? = null
     private var activeTrack: AudioTrack? = null
     private var activeUsbDevice: AudioDeviceInfo? = null
+    private var activeIsoSession: UsbExclusiveIsoSession? = null
     private var latestSettings = AudioSettings()
 
     @Volatile
@@ -221,7 +223,11 @@ class UsbDirectPlayer(
         playbackJob?.cancel()
         cleanupTrack()
 
-        val sampleRate = 48000
+        val dacRates = usbController.usbDevices.value
+            .firstOrNull { it.hasPermission }
+            ?.supportedSampleRates
+            .orEmpty()
+        val sampleRate = if (latestSettings.isBitPerfectMode && 96000 in dacRates) 96000 else 48000
         val durationMs = 3500L
         _state.update {
             it.copy(
@@ -233,14 +239,34 @@ class UsbDirectPlayer(
         }
 
         playbackJob = scope.launch {
+            onDirectPlaybackActive(true)
             try {
-                val track = buildAudioTrack(sampleRate, 2)
-                activeTrack = track
-                track.play()
+                val isoSession = if (latestSettings.isBitPerfectMode && usbController.hasGrantedAudioUsbDevice()) {
+                    usbController.openExclusiveIsoSession(sampleRate)
+                } else null
+                activeIsoSession = isoSession
 
-                val chunkFrames = 960 // 20ms @ 48kHz for glitch-free streaming
+                val track = if (isoSession == null) buildAudioTrack(sampleRate, 2) else null
+                activeTrack = track
+                track?.play()
+
+                if (isoSession != null) {
+                    _state.update {
+                        it.copy(
+                            isBitPerfectActive = true,
+                            isLowLatencyActive = true,
+                            outputSampleRateHz = isoSession.activeSampleRateHz,
+                            outputBitDepth = isoSession.profile.bitResolution,
+                            bufferLatencyMs = 8.0f,
+                            statusMessage = "UAPP USB Direct (${isoSession.profile.bitResolution}-bit @ ${isoSession.activeSampleRateHz / 1000f}kHz, ${isoSession.unlockedGainDb} dB DAC)",
+                        )
+                    }
+                }
+
+                val targetRate = isoSession?.activeSampleRateHz ?: sampleRate
+                val chunkFrames = (targetRate / 50).coerceAtLeast(480) // 20ms
                 val pcm = ByteArray(chunkFrames * 4)
-                val totalFrames = (sampleRate * durationMs / 1000L).toInt()
+                val totalFrames = (targetRate * durationMs / 1000L).toInt()
                 var frameCursor = 0
                 var lastUiUpdateMs = 0L
                 val isLittleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
@@ -248,10 +274,10 @@ class UsbDirectPlayer(
                 while (coroutineContextIsActive() && frameCursor < totalFrames) {
                     val framesThisChunk = minOf(chunkFrames, totalFrames - frameCursor)
                     for (f in 0 until framesThisChunk) {
-                        val t = (frameCursor + f).toDouble() / sampleRate
+                        val t = (frameCursor + f).toDouble() / targetRate
                         val env = when {
-                            frameCursor + f < 2400 -> (frameCursor + f) / 2400.0
-                            totalFrames - (frameCursor + f) < 4800 -> (totalFrames - (frameCursor + f)) / 4800.0
+                            frameCursor + f < targetRate / 20 -> (frameCursor + f) / (targetRate / 20.0)
+                            totalFrames - (frameCursor + f) < targetRate / 10 -> (totalFrames - (frameCursor + f)) / (targetRate / 10.0)
                             else -> 1.0
                         }
                         val wave = (
@@ -276,8 +302,7 @@ class UsbDirectPlayer(
                     }
 
                     val byteLen = framesThisChunk * 4
-                    val applyPcmBoost = latestSettings.isGlobalBoostEnabled &&
-                        (_state.value.isBitPerfectActive || !isSession0DspActive())
+                    val applyPcmBoost = latestSettings.isGlobalBoostEnabled
                     val (peakL, peakR) = if (applyPcmBoost) {
                         PcmBoostProcessor.processAndBoostPcm16(
                             pcm = pcm,
@@ -290,19 +315,27 @@ class UsbDirectPlayer(
                         computeStereoPeaks(pcm, 2, byteLen)
                     }
 
-                    track.write(pcm, 0, byteLen, AudioTrack.WRITE_BLOCKING)
+                    if (isoSession != null) {
+                        NativeUsbAudioBridge.writeIsoPcm16(isoSession.streamPtr, pcm, byteLen)
+                    } else {
+                        track?.write(pcm, 0, byteLen, AudioTrack.WRITE_BLOCKING)
+                    }
                     frameCursor += framesThisChunk
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastUiUpdateMs >= 66L) {
                         lastUiUpdateMs = nowMs
                         _state.update {
                             it.copy(
-                                positionMs = (frameCursor * 1000L) / sampleRate,
+                                positionMs = (frameCursor * 1000L) / targetRate,
                                 peakLeft = peakL,
                                 peakRight = peakR,
                             )
                         }
                     }
+                }
+
+                if (isoSession != null && coroutineContextIsActive()) {
+                    NativeUsbAudioBridge.drainIsoStream(isoSession.streamPtr)
                 }
 
                 _state.update {
@@ -325,11 +358,13 @@ class UsbDirectPlayer(
                 }
             } finally {
                 cleanupTrack()
+                onDirectPlaybackActive(false)
             }
         }
     }
 
     private suspend fun streamTrackToAudioTrack(track: AudioTrackItem, trackIndex: Int) {
+        onDirectPlaybackActive(true)
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
 
@@ -366,9 +401,28 @@ class UsbDirectPlayer(
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
-            var audioTrack = buildAudioTrack(sampleRate, channelCount)
+            var isoSession = if (latestSettings.isBitPerfectMode && usbController.hasGrantedAudioUsbDevice()) {
+                usbController.openExclusiveIsoSession(sampleRate)
+            } else null
+            activeIsoSession = isoSession
+
+            var audioTrack: AudioTrack? = if (isoSession == null) buildAudioTrack(sampleRate, channelCount) else null
             activeTrack = audioTrack
-            audioTrack.play()
+            audioTrack?.play()
+
+            if (isoSession != null) {
+                val iso = isoSession
+                _state.update {
+                    it.copy(
+                        isBitPerfectActive = true,
+                        isLowLatencyActive = true,
+                        outputSampleRateHz = iso.activeSampleRateHz,
+                        outputBitDepth = iso.profile.bitResolution,
+                        bufferLatencyMs = 8.0f,
+                        statusMessage = "UAPP USB Direct (${iso.profile.bitResolution}-bit @ ${iso.activeSampleRateHz / 1000f}kHz, ${iso.unlockedGainDb} dB DAC)",
+                    )
+                }
+            }
 
             val bufferInfo = MediaCodec.BufferInfo()
             var sawInputEos = false
@@ -427,9 +481,7 @@ class UsbDirectPlayer(
                             }
                             outBuf.get(pcmScratch, 0, size)
 
-                            val applyPcmBoost = latestSettings.isGlobalBoostEnabled &&
-                                channelCount == 2 &&
-                                (_state.value.isBitPerfectActive || !isSession0DspActive())
+                            val applyPcmBoost = latestSettings.isGlobalBoostEnabled && channelCount == 2
                             val (peakL, peakR) = if (applyPcmBoost) {
                                 PcmBoostProcessor.processAndBoostPcm16(
                                     pcm = pcmScratch,
@@ -441,7 +493,23 @@ class UsbDirectPlayer(
                             } else {
                                 computeStereoPeaks(pcmScratch, channelCount, size)
                             }
-                            audioTrack.write(pcmScratch, 0, size, AudioTrack.WRITE_BLOCKING)
+
+                            val activeIso = isoSession
+                            if (activeIso != null) {
+                                val outBytes = if (sampleRate != activeIso.activeSampleRateHz) {
+                                    PcmBoostProcessor.resamplePcm16(
+                                        src = pcmScratch,
+                                        srcLength = size,
+                                        srcRate = sampleRate,
+                                        dstRate = activeIso.activeSampleRateHz,
+                                        channels = channelCount,
+                                    )
+                                } else pcmScratch
+                                val outLen = if (sampleRate != activeIso.activeSampleRateHz) outBytes.size else size
+                                NativeUsbAudioBridge.writeIsoPcm16(activeIso.streamPtr, outBytes, outLen)
+                            } else {
+                                audioTrack?.write(pcmScratch, 0, size, AudioTrack.WRITE_BLOCKING)
+                            }
 
                             val nowMs = System.currentTimeMillis()
                             if (nowMs - lastUiUpdateMs >= 66L) {
@@ -471,16 +539,19 @@ class UsbDirectPlayer(
                         if (newRate != sampleRate || newCh != channelCount) {
                             sampleRate = newRate
                             channelCount = newCh
-                            cleanupTrack()
-                            audioTrack = buildAudioTrack(sampleRate, channelCount)
-                            activeTrack = audioTrack
-                            audioTrack.play()
+                            if (isoSession == null) {
+                                cleanupTrack()
+                                audioTrack = buildAudioTrack(sampleRate, channelCount)
+                                activeTrack = audioTrack
+                                audioTrack?.play()
+                            }
                         }
                     }
                 }
             }
 
             if (sawOutputEos && coroutineContextIsActive()) {
+                isoSession?.let { NativeUsbAudioBridge.drainIsoStream(it.streamPtr) }
                 val queue = _state.value.queue
                 if (queue.size > 1) {
                     val next = (trackIndex + 1) % queue.size
@@ -519,6 +590,7 @@ class UsbDirectPlayer(
             } catch (_: Exception) {
             }
             cleanupTrack()
+            onDirectPlaybackActive(false)
         }
     }
 
@@ -602,6 +674,8 @@ class UsbDirectPlayer(
     }
 
     private fun cleanupTrack() {
+        usbController.closeExclusiveIsoSession(activeIsoSession)
+        activeIsoSession = null
         activeUsbDevice?.let { routeMonitor.clearBitPerfectMixer(it) }
         activeUsbDevice = null
         try {

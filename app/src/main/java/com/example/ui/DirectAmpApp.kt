@@ -146,7 +146,6 @@ fun DirectAmpApp(
     val activePlaybackStreams by viewModel.activePlaybackStreams.collectAsStateWithLifecycle()
 
     val latestSettings by rememberUpdatedState(settings)
-    val latestDspState by rememberUpdatedState(dspState)
     var browserUrl by remember { mutableStateOf("https://m.youtube.com") }
     var browserProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -155,15 +154,11 @@ fun DirectAmpApp(
 
     val syncWebAudio: (WebView) -> Unit = remember {
         { wv ->
-            val mode = latestDspState.mode
-            val applyWebGain = mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM ||
-                mode == com.example.data.DspEngineMode.STANDBY
-            val applyWebEq = mode != com.example.data.DspEngineMode.ACTIVE_DYNAMICS_HAL
             wv.evaluateJavascript(
                 WebAudioBoostScript.buildAttachAndSyncScript(
                     settings = latestSettings,
-                    applyGainBoost = applyWebGain,
-                    applyEqBoost = applyWebEq,
+                    applyGainBoost = true,
+                    applyEqBoost = true,
                 ),
             ) { result ->
                 val count = result?.toIntOrNull()
@@ -179,9 +174,11 @@ fun DirectAmpApp(
     var webViewError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(currentRoute) {
-        if (currentRoute == ROUTE_BROWSER) {
+        val isBrowser = currentRoute == ROUTE_BROWSER
+        if (isBrowser) {
             browserActivated = true
         }
+        viewModel.setBrowserForegroundActive(isBrowser)
     }
 
     // Lazily create a single persistent WebView only after the user opens the Browser tab,
@@ -245,7 +242,7 @@ fun DirectAmpApp(
     }
 
     // Sync Gain/EQ/Limiter changes immediately into the live WebView audio graph
-    LaunchedEffect(settings, dspState.mode, browserWebView) {
+    LaunchedEffect(settings, browserWebView) {
         val wv = browserWebView ?: return@LaunchedEffect
         syncWebAudio(wv)
     }

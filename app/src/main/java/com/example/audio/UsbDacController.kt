@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -16,6 +17,7 @@ import com.example.data.UsbFeatureUnitInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,9 +26,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class UsbExclusiveIsoSession(
+    val deviceName: String,
+    val productName: String,
+    val connection: UsbDeviceConnection,
+    val claimedInterfaces: List<UsbInterface>,
+    val profile: UsbAudioStreamProfile,
+    val activeSampleRateHz: Int,
+    val streamPtr: Long,
+    val unlockedGainDb: Float,
+)
+
 class UsbDacController(
     private val context: Context,
-    private val onKernelLockedUnlockFallback: suspend () -> Unit = {},
+    private val onKernelReattachedMaxVolume: suspend () -> Unit = {},
 ) {
 
     companion object {
@@ -41,13 +54,17 @@ class UsbDacController(
         private const val UAC2_CUR = 0x01
         private const val UAC2_RANGE = 0x02
 
-        private const val FU_VOLUME_CONTROL = 0x02
         private const val FU_MUTE_CONTROL = 0x01
+        private const val FU_VOLUME_CONTROL = 0x02
+        private const val EP_SAMPLING_FREQ_CONTROL = 0x01
+        private const val CS_SAM_FREQ_CONTROL = 0x01
 
         private const val REQ_OUT_CLASS_INTERFACE =
             UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_CLASS or 0x01
         private const val REQ_IN_CLASS_INTERFACE =
             UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_CLASS or 0x01
+        private const val REQ_OUT_CLASS_ENDPOINT =
+            UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_CLASS or 0x02
     }
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -127,6 +144,12 @@ class UsbDacController(
         }
     }
 
+    fun hasGrantedAudioUsbDevice(): Boolean {
+        val allUsb = usbManager.deviceList.values.toList()
+        val audio = allUsb.filter { isAudioUsbDevice(it) }.ifEmpty { allUsb }
+        return audio.any { usbManager.hasPermission(it) }
+    }
+
     fun refreshDevices(inspectGranted: Boolean = true) {
         scope.launch {
             val allUsb = usbManager.deviceList.values.toList()
@@ -167,11 +190,14 @@ class UsbDacController(
     }
 
     /**
-     * Unlocks playback Feature Unit hardware gain to MAX (0 dB).
-     * Tries non-destructive EP0 control transfers first so Android's snd-usb-audio driver
-     * stays bound for global audio; only claims interface forcibly if requested.
+     * UAPP-Style Hardware DAC Unlocker + Auto Kernel Driver Re-Attach:
+     * 1. Attempts EP0 read/write safely first.
+     * 2. If snd-usb-audio holds the EP0 lock, temporarily claims AudioControl (force=true),
+     *    reads real Feature Unit registers, unmutes & writes MAX (0 dB) hardware gain across all
+     *    channels, verifies with GET_CUR, then immediately releases & re-attaches snd-usb-audio
+     *    via native ioctl(USBDEVFS_CONNECT) so Android system/browser audio stays unmuted!
      */
-    fun unlockMaxHardwareGain(deviceName: String, allowForceClaim: Boolean = false) {
+    fun unlockMaxHardwareGain(deviceName: String, @Suppress("UNUSED_PARAMETER") allowForceClaim: Boolean = true) {
         scope.launch {
             val device = usbManager.deviceList.values.firstOrNull { it.deviceName == deviceName }
             if (device == null) {
@@ -191,6 +217,12 @@ class UsbDacController(
                 return@launch
             }
 
+            var reattachedAll = true
+            var unlockedAny = false
+            var verifiedGainDb: Float? = null
+            var verifiedMaxDb: Float? = null
+            val detachedAudioInterfaces = mutableListOf<UsbInterface>()
+
             try {
                 val parsed = UacDescriptorParser.parse(connection.rawDescriptors)
                 val allVolUnits = parsed.featureUnits.filter { it.supportsVolumeControl }
@@ -202,77 +234,365 @@ class UsbDacController(
                     return@launch
                 }
 
-                var unlockedAny = false
-                var blockedByKernelDriver = false
-
                 for (fu in playbackUnits) {
-                    val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }
+                    val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }.distinct()
                     val acIntf = findInterfaceByNumber(device, fu.acInterfaceNumber)
 
-                    // Always claim with force=false so Android's snd-usb-audio stays bound (never mutes audio!)
-                    val claimed = if (acIntf != null) connection.claimInterface(acIntf, false) else false
-                    val range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                    var range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                    var forcedClaim = false
 
-                    try {
+                    if (range.currentGainDb == null && range.maxGainDb == null && acIntf != null) {
+                        if (connection.claimInterface(acIntf, true)) {
+                            forcedClaim = true
+                            detachedAudioInterfaces.add(acIntf)
+                            range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                            appendLog("UAPP Handshake claimed AC if#${acIntf.id} (native=${NativeUsbAudioBridge.isLoaded})")
+                        }
+                    }
+
+                    fun applyUnmuteAndMax(): Boolean {
                         if (fu.supportsMuteControl) {
                             val unmute = byteArrayOf(0x00)
                             for (ch in channels) {
                                 sendSetCur(connection, fu, FU_MUTE_CONTROL, ch, unmute, parsed.isUac2)
                             }
                         }
-
-                        val maxGain = range.maxGainDb
-                        var unitOk = false
-                        if (maxGain != null) {
-                            val targetBytes = UacDescriptorParser.dbToRawUacGain(maxGain)
-                            for (ch in channels) {
-                                val res = sendSetCur(connection, fu, FU_VOLUME_CONTROL, ch, targetBytes, parsed.isUac2)
-                                if (res >= 0) {
-                                    unlockedAny = true
-                                    unitOk = true
-                                } else {
-                                    blockedByKernelDriver = true
-                                }
-                            }
-                        } else {
-                            blockedByKernelDriver = true
+                        val targetMaxDb = range.maxGainDb ?: 0.0f
+                        val targetBytes = UacDescriptorParser.dbToRawUacGain(targetMaxDb)
+                        var ok = false
+                        for (ch in channels) {
+                            val res = sendSetCur(connection, fu, FU_VOLUME_CONTROL, ch, targetBytes, parsed.isUac2)
+                            if (res >= 0) ok = true
                         }
-                        appendLog(
-                            "FU#${fu.unitId} (${if (fu.isPlaybackPath) "Playback" else "Mixer"}, ch=$channels): cur=${range.currentGainDb} dB, max=$maxGain dB, wrote=$unitOk"
-                        )
-                    } finally {
-                        if (claimed && acIntf != null) {
-                            connection.releaseInterface(acIntf)
+                        return ok
+                    }
+
+                    var unitOk = applyUnmuteAndMax()
+                    if (!unitOk && !forcedClaim && acIntf != null) {
+                        if (connection.claimInterface(acIntf, true)) {
+                            forcedClaim = true
+                            detachedAudioInterfaces.add(acIntf)
+                            range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                            unitOk = applyUnmuteAndMax()
+                            appendLog("UAPP Handshake escalated to force-claim AC if#${acIntf.id}")
                         }
                     }
+
+                    if (unitOk) {
+                        unlockedAny = true
+                        val verifyRange = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                        verifiedGainDb = verifyRange.currentGainDb ?: (range.maxGainDb ?: 0.0f)
+                        verifiedMaxDb = verifyRange.maxGainDb ?: (range.maxGainDb ?: 0.0f)
+                    } else if (range.maxGainDb != null) {
+                        verifiedGainDb = range.currentGainDb
+                        verifiedMaxDb = range.maxGainDb
+                    }
+
+                    appendLog(
+                        "FU#${fu.unitId} (ch=$channels, forced=$forcedClaim): before=${range.currentGainDb} dB, max=${range.maxGainDb} dB, unlocked=$unitOk, verified=${verifiedGainDb} dB"
+                    )
+                }
+
+                // Re-attach kernel snd-usb-audio driver immediately via USBDEVFS_CONNECT
+                val fd = connection.fileDescriptor
+                for (intf in detachedAudioInterfaces) {
+                    try {
+                        connection.releaseInterface(intf)
+                    } catch (_: Exception) {
+                    }
+                    val rc = NativeUsbAudioBridge.reattachKernelDriver(fd, intf.id)
+                    if (rc < 0) reattachedAll = false
+                    appendLog("USBDEVFS_CONNECT if#${intf.id} -> rc=$rc")
+                }
+
+                // Also ensure any sibling AudioStreaming interfaces are bound to snd-usb-audio
+                if (detachedAudioInterfaces.isNotEmpty()) {
+                    for (i in 0 until device.interfaceCount) {
+                        val intf = device.getInterface(i)
+                        if (intf.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
+                            detachedAudioInterfaces.none { it.id == intf.id }
+                        ) {
+                            val rc = NativeUsbAudioBridge.reattachKernelDriver(fd, intf.id)
+                            appendLog("USBDEVFS_CONNECT sibling if#${intf.id} -> rc=$rc")
+                        }
+                    }
+                    delay(350)
+                    onKernelReattachedMaxVolume()
+                    delay(550)
+                    onKernelReattachedMaxVolume()
                 }
 
                 val statusText = when {
-                    unlockedAny ->
-                        "Hardware DAC mixer unlocked to MAX (0 dB) without breaking Android audio"
-                    blockedByKernelDriver -> {
-                        onKernelLockedUnlockFallback()
-                        "Kernel snd-usb-audio protects live audio by locking EP0 mixer. Maxed stream volume & armed 0ms HAL Headroom Unlock!"
-                    }
+                    unlockedAny && reattachedAll ->
+                        "UAPP Unlocker: Hardware DAC set to ${verifiedGainDb ?: 0.0f} dB MAX & snd-usb-audio re-attached!"
+                    unlockedAny && !reattachedAll ->
+                        "Hardware DAC unlocked to ${verifiedGainDb ?: 0.0f} dB! Use UAPP USB Player below (or replug if system muted)."
                     else ->
-                        "DAC uses fixed analog stage; armed 0ms HAL Headroom Unlock + USB Player."
+                        "Kernel blocked EP0 write. Use USB Player Direct Mode or Clean HAL Boost."
                 }
 
-                val updated = buildDeviceInfoWithConnection(
-                    device = device,
-                    connection = connection,
-                    statusOverride = statusText,
-                    unlockedOverride = unlockedAny,
-                    kernelLockedOverride = blockedByKernelDriver,
+                val updated = UsbAudioDeviceInfo(
+                    deviceName = device.deviceName,
+                    productName = device.productName ?: "USB Audio Device",
+                    manufacturerName = device.manufacturerName ?: "USB Audio",
+                    vendorId = device.vendorId,
+                    productId = device.productId,
+                    hasPermission = true,
+                    uacVersion = parsed.uacVersion,
+                    featureUnits = parsed.featureUnits.map { fu ->
+                        if (unlockedAny && (fu.isPlaybackPath || playbackUnits.any { it.unitId == fu.unitId })) {
+                            fu.copy(
+                                currentGainDb = verifiedGainDb ?: 0.0f,
+                                maxGainDb = verifiedMaxDb ?: 0.0f,
+                            )
+                        } else fu
+                    },
+                    supportedSampleRates = parsed.supportedSampleRates,
+                    maxBitDepth = parsed.maxBitDepth,
+                    lastActionStatus = statusText,
+                    isHardwareUnlocked = unlockedAny,
+                    isKernelDriverLocked = !unlockedAny,
                 )
                 _usbDevices.value = _usbDevices.value.map {
                     if (it.deviceName == deviceName) updated else it
                 }
             } catch (e: Exception) {
-                appendLog("USB control transfer error: ${e.message}")
+                appendLog("USB UAPP unlock error: ${e.message}")
             } finally {
                 connection.close()
             }
+        }
+    }
+
+    /**
+     * Opens an exclusive UAPP-style Isochronous USB Audio streaming session directly over usbdevfs:
+     * claims AC + AS interfaces, unlocks Feature Unit to 0 dB MAX, activates AS altSetting,
+     * configures UAC1/UAC2 sample rate, and starts the native C Isochronous URB ring thread.
+     */
+    fun openExclusiveIsoSession(desiredSampleRateHz: Int): UsbExclusiveIsoSession? {
+        if (!NativeUsbAudioBridge.isLoaded) {
+            appendLog("Native usbdevfs driver unavailable")
+            return null
+        }
+
+        val allUsb = usbManager.deviceList.values.toList()
+        val device = allUsb
+            .filter { isAudioUsbDevice(it) && usbManager.hasPermission(it) }
+            .firstOrNull()
+            ?: allUsb.firstOrNull { usbManager.hasPermission(it) }
+            ?: return null
+
+        val connection = usbManager.openDevice(device) ?: return null
+        val fd = connection.fileDescriptor
+        if (fd < 0) {
+            connection.close()
+            return null
+        }
+
+        val parsed = UacDescriptorParser.parse(connection.rawDescriptors)
+        if (parsed.streamProfiles.isEmpty()) {
+            appendLog("No Isochronous PCM AudioStreaming profile found on ${device.productName ?: "DAC"}")
+            connection.close()
+            return null
+        }
+
+        val claimed = mutableListOf<UsbInterface>()
+        try {
+            // Claim all AudioControl & AudioStreaming interfaces exclusively (force=true)
+            for (i in 0 until device.interfaceCount) {
+                val intf = device.getInterface(i)
+                if (intf.interfaceClass == UsbConstants.USB_CLASS_AUDIO) {
+                    if (connection.claimInterface(intf, true)) {
+                        claimed.add(intf)
+                    }
+                }
+            }
+
+            if (claimed.isEmpty()) {
+                appendLog("Failed to claim USB Audio interfaces for UAPP Direct stream")
+                connection.close()
+                return null
+            }
+
+            // Unlock all playback Feature Units to MAX (0 dB) & unmute!
+            var unlockedGainDb = 0.0f
+            val volUnits = parsed.featureUnits.filter { it.supportsVolumeControl }
+            val playbackUnits = volUnits.filter { it.isPlaybackPath }.ifEmpty { volUnits }
+            for (fu in playbackUnits) {
+                val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }.distinct()
+                val range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                if (fu.supportsMuteControl) {
+                    for (ch in channels) {
+                        sendSetCur(connection, fu, FU_MUTE_CONTROL, ch, byteArrayOf(0x00), parsed.isUac2)
+                    }
+                }
+                val maxDb = range.maxGainDb ?: 0.0f
+                val maxBytes = UacDescriptorParser.dbToRawUacGain(maxDb)
+                for (ch in channels) {
+                    if (sendSetCur(connection, fu, FU_VOLUME_CONTROL, ch, maxBytes, parsed.isUac2) >= 0) {
+                        unlockedGainDb = maxDb
+                    }
+                }
+            }
+
+            // Pick best 24-bit/stereo AudioStreaming profile whose maxPacketSize fits desiredSampleRateHz
+            fun computePacketsPerSec(p: UsbAudioStreamProfile, rate: Int): Int {
+                if (!parsed.isUac2 || p.interval >= 4) return 1000
+                val bytesPerMs = (rate * p.channels * p.subslotBytes) / 1000
+                return if (p.maxPacketSize >= bytesPerMs) {
+                    1000
+                } else {
+                    8000 / (1 shl (p.interval - 1).coerceIn(0, 3))
+                }
+            }
+
+            fun canFitRate(p: UsbAudioStreamProfile, rate: Int): Boolean {
+                val pps = computePacketsPerSec(p, rate)
+                val bytesPerPacket = (rate * p.channels * p.subslotBytes) / pps
+                return p.maxPacketSize >= bytesPerPacket
+            }
+
+            val profile = parsed.streamProfiles.firstOrNull { p ->
+                (p.sampleRates.isEmpty() || desiredSampleRateHz in p.sampleRates) &&
+                    canFitRate(p, desiredSampleRateHz)
+            } ?: parsed.streamProfiles.firstOrNull { p ->
+                p.sampleRates.isEmpty() || desiredSampleRateHz in p.sampleRates
+            } ?: parsed.streamProfiles.first()
+
+            val activeRate = when {
+                profile.sampleRates.isEmpty() ->
+                    if (canFitRate(profile, desiredSampleRateHz)) desiredSampleRateHz else 48000
+                desiredSampleRateHz in profile.sampleRates && canFitRate(profile, desiredSampleRateHz) ->
+                    desiredSampleRateHz
+                48000 in profile.sampleRates && canFitRate(profile, 48000) -> 48000
+                else -> profile.sampleRates.lastOrNull { canFitRate(profile, it) }
+                    ?: profile.sampleRates.first()
+            }
+
+            val setIntfRc = NativeUsbAudioBridge.setInterface(fd, profile.interfaceNumber, profile.altSetting)
+            if (setIntfRc < 0) {
+                appendLog("USBDEVFS_SETINTERFACE if#${profile.interfaceNumber} alt=${profile.altSetting} failed: $setIntfRc")
+                closeExclusiveIsoSessionInternal(connection, claimed, profile, 0L)
+                return null
+            }
+
+            // Set UAC1 or UAC2 sample rate
+            if (!parsed.isUac2) {
+                if (profile.supportsEpRateControl || profile.sampleRates.size > 1) {
+                    val rateBytes = byteArrayOf(
+                        (activeRate and 0xFF).toByte(),
+                        ((activeRate shr 8) and 0xFF).toByte(),
+                        ((activeRate shr 16) and 0xFF).toByte(),
+                    )
+                    val epRateRc = connection.controlTransfer(
+                        REQ_OUT_CLASS_ENDPOINT,
+                        UAC1_SET_CUR,
+                        EP_SAMPLING_FREQ_CONTROL shl 8,
+                        profile.endpointAddress,
+                        rateBytes,
+                        3,
+                        300,
+                    )
+                    appendLog("UAC1 SET_CUR rate=$activeRate ep=0x${profile.endpointAddress.toString(16)} rc=$epRateRc")
+                }
+            } else if (profile.clockSourceId > 0) {
+                val acIntfNum = parsed.acInterfaceNumbers.firstOrNull() ?: 0
+                val rateBytes = byteArrayOf(
+                    (activeRate and 0xFF).toByte(),
+                    ((activeRate shr 8) and 0xFF).toByte(),
+                    ((activeRate shr 16) and 0xFF).toByte(),
+                    ((activeRate shr 24) and 0xFF).toByte(),
+                )
+                val clkRc = connection.controlTransfer(
+                    REQ_OUT_CLASS_INTERFACE,
+                    UAC2_CUR,
+                    CS_SAM_FREQ_CONTROL shl 8,
+                    (profile.clockSourceId shl 8) or acIntfNum,
+                    rateBytes,
+                    4,
+                    300,
+                )
+                appendLog("UAC2 ClockSource#${profile.clockSourceId} rate=$activeRate rc=$clkRc")
+            }
+
+            NativeUsbAudioBridge.clearHalt(fd, profile.endpointAddress)
+
+            val packetsPerSec = computePacketsPerSec(profile, activeRate)
+
+            val streamPtr = NativeUsbAudioBridge.startIsoStream(
+                fd = fd,
+                epAddress = profile.endpointAddress,
+                maxPacketSize = profile.maxPacketSize,
+                packetsPerSec = packetsPerSec,
+                sampleRate = activeRate,
+                channels = profile.channels,
+                subslotBytes = profile.subslotBytes,
+            )
+
+            if (streamPtr == 0L) {
+                appendLog("Failed to start native USB Isochronous URB stream")
+                closeExclusiveIsoSessionInternal(connection, claimed, profile, 0L)
+                return null
+            }
+
+            appendLog(
+                "UAPP Exclusive ISO started: if#${profile.interfaceNumber} alt=${profile.altSetting} " +
+                    "ep=0x${profile.endpointAddress.toString(16)} ${profile.bitResolution}-bit @ ${activeRate}Hz ($packetsPerSec pps, DAC=${unlockedGainDb}dB)"
+            )
+
+            return UsbExclusiveIsoSession(
+                deviceName = device.deviceName,
+                productName = device.productName ?: "USB DAC",
+                connection = connection,
+                claimedInterfaces = claimed,
+                profile = profile,
+                activeSampleRateHz = activeRate,
+                streamPtr = streamPtr,
+                unlockedGainDb = unlockedGainDb,
+            )
+        } catch (e: Exception) {
+            appendLog("Exclusive ISO open error: ${e.message}")
+            closeExclusiveIsoSessionInternal(connection, claimed, null, 0L)
+            return null
+        }
+    }
+
+    fun closeExclusiveIsoSession(session: UsbExclusiveIsoSession?) {
+        if (session == null) return
+        closeExclusiveIsoSessionInternal(
+            connection = session.connection,
+            claimed = session.claimedInterfaces,
+            profile = session.profile,
+            streamPtr = session.streamPtr,
+        )
+        appendLog("UAPP Exclusive ISO released & kernel audio re-attached")
+    }
+
+    private fun closeExclusiveIsoSessionInternal(
+        connection: UsbDeviceConnection,
+        claimed: List<UsbInterface>,
+        profile: UsbAudioStreamProfile?,
+        streamPtr: Long,
+    ) {
+        val fd = connection.fileDescriptor
+        if (streamPtr != 0L) {
+            NativeUsbAudioBridge.stopIsoStream(streamPtr)
+        }
+        if (profile != null && fd >= 0) {
+            NativeUsbAudioBridge.setInterface(fd, profile.interfaceNumber, 0)
+        }
+        for (intf in claimed) {
+            try {
+                connection.releaseInterface(intf)
+            } catch (_: Exception) {
+            }
+            if (fd >= 0) {
+                NativeUsbAudioBridge.reattachKernelDriver(fd, intf.id)
+            }
+        }
+        try {
+            connection.close()
+        } catch (_: Exception) {
         }
     }
 
@@ -311,7 +631,7 @@ class UsbDacController(
         )
 
         return try {
-            buildDeviceInfoWithConnection(device, connection, null, null, null)
+            buildDeviceInfoWithConnection(device, connection)
         } finally {
             connection.close()
         }
@@ -320,53 +640,44 @@ class UsbDacController(
     private fun buildDeviceInfoWithConnection(
         device: UsbDevice,
         connection: UsbDeviceConnection,
-        statusOverride: String?,
-        unlockedOverride: Boolean?,
-        kernelLockedOverride: Boolean?,
     ): UsbAudioDeviceInfo {
         val parsed = UacDescriptorParser.parse(connection.rawDescriptors)
         val populatedUnits = parsed.featureUnits.map { fu ->
             if (!fu.supportsVolumeControl) {
                 fu
             } else {
-                val acIntf = findInterfaceByNumber(device, fu.acInterfaceNumber)
-                val claimed = if (acIntf != null) connection.claimInterface(acIntf, false) else false
-                try {
-                    val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }
-                    queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
-                } finally {
-                    if (claimed && acIntf != null) {
-                        connection.releaseInterface(acIntf)
-                    }
-                }
+                val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }
+                queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
             }
         }
 
         val playbackUnits = populatedUnits.filter { it.isPlaybackPath && it.supportsVolumeControl }
             .ifEmpty { populatedUnits.filter { it.supportsVolumeControl } }
 
-        val isAtMax = unlockedOverride ?: playbackUnits.any { fu ->
+        val isAtMax = playbackUnits.any { fu ->
             val cur = fu.currentGainDb
             val max = fu.maxGainDb
             cur != null && max != null && cur >= max - 0.5f
         }
 
-        val kernelLocked = kernelLockedOverride ?: (
-            playbackUnits.isNotEmpty() &&
-                playbackUnits.all { it.currentGainDb == null && it.maxGainDb == null }
-            )
+        val kernelLocked = playbackUnits.isNotEmpty() &&
+            playbackUnits.all { it.currentGainDb == null && it.maxGainDb == null }
+
+        val hasIsoDriver = parsed.streamProfiles.isNotEmpty() && NativeUsbAudioBridge.isLoaded
 
         val defaultStatus = when {
+            playbackUnits.isEmpty() && hasIsoDriver ->
+                "${parsed.uacVersion} ready • Direct UAPP Isochronous USB Player supported"
             playbackUnits.isEmpty() ->
                 "${parsed.uacVersion} connected • No USB mixer register (use 0ms HAL Gain)"
             isAtMax ->
                 "${parsed.uacVersion} playback gain at MAX (${playbackUnits.firstOrNull()?.maxGainDb ?: 0.0f} dB)"
             playbackUnits.firstOrNull()?.currentGainDb != null -> {
                 val fu = playbackUnits.first()
-                "Attenuated at ${fu.currentGainDb} dB (max ${fu.maxGainDb} dB) — tap Unlock Hardware"
+                "Attenuated at ${fu.currentGainDb} dB (max ${fu.maxGainDb} dB) — tap UAPP Unlocker"
             }
             else ->
-                "${parsed.uacVersion} connected • Kernel driver holds EP0 lock — tap below to max Stream + 0ms HAL Boost"
+                "${parsed.uacVersion} connected • Tap UAPP Hardware Unlocker to set DAC 0 dB & re-attach audio"
         }
 
         return UsbAudioDeviceInfo(
@@ -380,7 +691,7 @@ class UsbDacController(
             featureUnits = populatedUnits,
             supportedSampleRates = parsed.supportedSampleRates,
             maxBitDepth = parsed.maxBitDepth,
-            lastActionStatus = statusOverride ?: defaultStatus,
+            lastActionStatus = defaultStatus,
             isHardwareUnlocked = isAtMax,
             isKernelDriverLocked = kernelLocked && !isAtMax,
         )

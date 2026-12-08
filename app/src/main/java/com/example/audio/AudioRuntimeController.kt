@@ -31,19 +31,17 @@ class AudioRuntimeController private constructor(private val appContext: Context
 
     val settingsRepository = AudioSettingsRepository(appContext)
     val routeMonitor = AudioRouteMonitor(appContext)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val globalDsp = GlobalDspEngine(sessionId = 0)
     val usbController: UsbDacController = UsbDacController(appContext) {
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         routeMonitor.setMediaVolume(maxVol)
-        settingsRepository.setGlobalBoostEnabled(true)
+        routeMonitor.refreshTelemetry()
     }
-    val directPlayer = UsbDirectPlayer(appContext, routeMonitor) {
-        val mode = globalDsp.state.value.mode
-        mode == com.example.data.DspEngineMode.ACTIVE_DYNAMICS_HAL ||
-            mode == com.example.data.DspEngineMode.ACTIVE_LOUDNESS_FALLBACK
+    val directPlayer: UsbDirectPlayer = UsbDirectPlayer(appContext, routeMonitor, usbController) { active ->
+        isDirectPlayerActive = active
+        reapplySession0Dsp()
     }
-
-    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val externalSessionEngines = ConcurrentHashMap<Int, GlobalDspEngine>()
@@ -55,6 +53,38 @@ class AudioRuntimeController private constructor(private val appContext: Context
 
     @Volatile
     private var latestSettings = AudioSettings()
+
+    @Volatile
+    private var isDirectPlayerActive = false
+
+    @Volatile
+    private var isBrowserForeground = false
+
+    fun setBrowserForegroundActive(active: Boolean) {
+        if (isBrowserForeground != active) {
+            isBrowserForeground = active
+            reapplySession0Dsp()
+        }
+    }
+
+    private fun reapplySession0Dsp() {
+        val suppressSession0 = isDirectPlayerActive || isBrowserForeground
+        val effectiveSettings = if (suppressSession0) {
+            latestSettings.copy(isGlobalBoostEnabled = false)
+        } else {
+            latestSettings
+        }
+        val session0State = globalDsp.applySettings(effectiveSettings)
+        val needsPerSessionFallback =
+            !suppressSession0 && session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+        externalSessionEngines.values.forEach { engine ->
+            if (needsPerSessionFallback) {
+                engine.applySettings(latestSettings)
+            } else {
+                engine.releaseEffects()
+            }
+        }
+    }
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -104,16 +134,7 @@ class AudioRuntimeController private constructor(private val appContext: Context
         scope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 latestSettings = settings
-                val session0State = globalDsp.applySettings(settings)
-                val needsPerSessionFallback =
-                    session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
-                externalSessionEngines.values.forEach { engine ->
-                    if (needsPerSessionFallback) {
-                        engine.applySettings(settings)
-                    } else {
-                        engine.releaseEffects()
-                    }
-                }
+                reapplySession0Dsp()
                 directPlayer.updateSettings(settings)
                 syncForegroundService(settings)
             }

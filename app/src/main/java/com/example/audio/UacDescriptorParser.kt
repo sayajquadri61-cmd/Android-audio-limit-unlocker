@@ -3,23 +3,43 @@ package com.example.audio
 import com.example.data.UsbFeatureUnitInfo
 import kotlin.math.roundToInt
 
+data class UsbAudioStreamProfile(
+    val interfaceNumber: Int,
+    val altSetting: Int,
+    val endpointAddress: Int,
+    val maxPacketSize: Int,
+    val interval: Int,
+    val channels: Int,
+    val subslotBytes: Int,
+    val bitResolution: Int,
+    val sampleRates: List<Int>,
+    val terminalLink: Int,
+    val clockSourceId: Int,
+    val supportsEpRateControl: Boolean,
+)
+
 data class ParsedUacDescriptors(
     val uacVersion: String,
     val isUac2: Boolean,
     val featureUnits: List<UsbFeatureUnitInfo>,
     val supportedSampleRates: List<Int>,
     val maxBitDepth: Int,
+    val streamProfiles: List<UsbAudioStreamProfile> = emptyList(),
+    val clockSourceIds: List<Int> = emptyList(),
+    val acInterfaceNumbers: List<Int> = emptyList(),
 )
 
 /**
  * Pure Kotlin parser for USB Audio Class (UAC1 & UAC2) configuration descriptors.
- * Traces AudioControl Output Terminals -> Feature Units to identify Playback Volume
- * registers (vs Microphone / Sidetone) and records per-channel volume controls.
+ * Extracts Feature Units (with Playback path tracing), Clock Sources, and
+ * AudioStreaming Isochronous OUT endpoint profiles for UAPP-style direct USB playback.
  */
 object UacDescriptorParser {
 
     private const val DESC_INTERFACE = 0x04
+    private const val DESC_ENDPOINT = 0x05
     private const val DESC_CS_INTERFACE = 0x24
+    private const val DESC_CS_ENDPOINT = 0x25
 
     private const val USB_CLASS_AUDIO = 0x01
     private const val SUBCLASS_AUDIO_CONTROL = 0x01
@@ -31,7 +51,9 @@ object UacDescriptorParser {
     private const val AC_MIXER_UNIT = 0x04
     private const val AC_SELECTOR_UNIT = 0x05
     private const val AC_FEATURE_UNIT = 0x06
+    private const val AC_CLOCK_SOURCE = 0x0A
 
+    private const val AS_GENERAL = 0x01
     private const val AS_FORMAT_TYPE = 0x02
 
     private data class OutputTerminalNode(
@@ -49,6 +71,38 @@ object UacDescriptorParser {
         val volumeChannels: List<Int>,
         val channelCount: Int,
     )
+
+    private class PendingAltProfile {
+        var interfaceNumber: Int = -1
+        var altSetting: Int = 0
+        var isAudioStreaming: Boolean = false
+        var terminalLink: Int = 0
+        var isPcm: Boolean = true
+        var channels: Int = 2
+        var subslotBytes: Int = 2
+        var bitResolution: Int = 16
+        val sampleRates = linkedSetOf<Int>()
+        var outEpAddress: Int = -1
+        var outEpMaxPacketSize: Int = 0
+        var outEpInterval: Int = 1
+        var supportsEpRateControl: Boolean = false
+
+        fun reset(intfNum: Int, alt: Int, isStreaming: Boolean) {
+            interfaceNumber = intfNum
+            altSetting = alt
+            isAudioStreaming = isStreaming
+            terminalLink = 0
+            isPcm = true
+            channels = 2
+            subslotBytes = 2
+            bitResolution = 16
+            sampleRates.clear()
+            outEpAddress = -1
+            outEpMaxPacketSize = 0
+            outEpInterval = 1
+            supportsEpRateControl = false
+        }
+    }
 
     fun parse(rawDescriptors: ByteArray?): ParsedUacDescriptors {
         if (rawDescriptors == null || rawDescriptors.isEmpty()) {
@@ -68,10 +122,46 @@ object UacDescriptorParser {
         var uacVersion = "UAC1"
 
         val outputTerminals = mutableListOf<OutputTerminalNode>()
-        val sourceGraph = mutableMapOf<Int, List<Int>>() // unitId -> list of bSourceIDs
+        val sourceGraph = mutableMapOf<Int, List<Int>>()
         val rawFeatureUnits = mutableListOf<RawFeatureUnitNode>()
+        val usbStreamingInputTerminals = mutableSetOf<Int>()
+        val inputTerminalClocks = mutableMapOf<Int, Int>()
+        val clockSourceIds = linkedSetOf<Int>()
+        val acInterfaceNumbers = linkedSetOf<Int>()
         val sampleRates = linkedSetOf<Int>()
+        val streamProfiles = mutableListOf<UsbAudioStreamProfile>()
         var maxBitDepth = 16
+
+        val pendingAlt = PendingAltProfile()
+
+        fun flushPendingAlt() {
+            if (pendingAlt.isAudioStreaming &&
+                pendingAlt.outEpAddress >= 0 &&
+                pendingAlt.outEpMaxPacketSize > 0 &&
+                pendingAlt.isPcm &&
+                pendingAlt.subslotBytes in 2..4
+            ) {
+                val clockId = inputTerminalClocks[pendingAlt.terminalLink]
+                    ?: clockSourceIds.firstOrNull()
+                    ?: 0
+                streamProfiles.add(
+                    UsbAudioStreamProfile(
+                        interfaceNumber = pendingAlt.interfaceNumber,
+                        altSetting = pendingAlt.altSetting,
+                        endpointAddress = pendingAlt.outEpAddress,
+                        maxPacketSize = pendingAlt.outEpMaxPacketSize,
+                        interval = pendingAlt.outEpInterval,
+                        channels = pendingAlt.channels.coerceIn(1, 2),
+                        subslotBytes = pendingAlt.subslotBytes,
+                        bitResolution = pendingAlt.bitResolution,
+                        sampleRates = pendingAlt.sampleRates.toList().sorted(),
+                        terminalLink = pendingAlt.terminalLink,
+                        clockSourceId = clockId,
+                        supportsEpRateControl = pendingAlt.supportsEpRateControl,
+                    )
+                )
+            }
+        }
 
         var offset = 0
         while (offset + 2 <= rawDescriptors.size) {
@@ -80,9 +170,45 @@ object UacDescriptorParser {
             val type = rawDescriptors[offset + 1].toInt() and 0xFF
 
             if (type == DESC_INTERFACE && length >= 9) {
+                flushPendingAlt()
                 currentInterfaceNumber = rawDescriptors[offset + 2].toInt() and 0xFF
+                val altSetting = rawDescriptors[offset + 3].toInt() and 0xFF
                 currentInterfaceClass = rawDescriptors[offset + 5].toInt() and 0xFF
                 currentInterfaceSubClass = rawDescriptors[offset + 6].toInt() and 0xFF
+
+                if (currentInterfaceClass == USB_CLASS_AUDIO && currentInterfaceSubClass == SUBCLASS_AUDIO_CONTROL) {
+                    acInterfaceNumbers.add(currentInterfaceNumber)
+                }
+                pendingAlt.reset(
+                    intfNum = currentInterfaceNumber,
+                    alt = altSetting,
+                    isStreaming = (currentInterfaceClass == USB_CLASS_AUDIO &&
+                        currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING),
+                )
+            } else if (type == DESC_ENDPOINT && length >= 7 &&
+                currentInterfaceClass == USB_CLASS_AUDIO &&
+                currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING
+            ) {
+                val epAddr = rawDescriptors[offset + 2].toInt() and 0xFF
+                val attrs = rawDescriptors[offset + 3].toInt() and 0xFF
+                val isOut = (epAddr and 0x80) == 0
+                val isIso = (attrs and 0x03) == 1
+                if (isOut && isIso) {
+                    pendingAlt.outEpAddress = epAddr
+                    pendingAlt.outEpMaxPacketSize = read16BitLe(rawDescriptors, offset + 4) and 0x07FF
+                    pendingAlt.outEpInterval = (rawDescriptors[offset + 6].toInt() and 0xFF).coerceAtLeast(1)
+                }
+            } else if (type == DESC_CS_ENDPOINT && length >= 4 &&
+                currentInterfaceClass == USB_CLASS_AUDIO &&
+                currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING
+            ) {
+                val subType = rawDescriptors[offset + 2].toInt() and 0xFF
+                if (subType == 0x01) {
+                    val attrs = rawDescriptors[offset + 3].toInt() and 0xFF
+                    if (!isUac2 && (attrs and 0x01) != 0) {
+                        pendingAlt.supportsEpRateControl = true
+                    }
+                }
             } else if (type == DESC_CS_INTERFACE && currentInterfaceClass == USB_CLASS_AUDIO && length >= 3) {
                 val subType = rawDescriptors[offset + 2].toInt() and 0xFF
 
@@ -90,11 +216,23 @@ object UacDescriptorParser {
                     when (subType) {
                         AC_HEADER -> {
                             if (length >= 5) {
-                                val bcdLow = rawDescriptors[offset + 3].toInt() and 0xFF
-                                val bcdHigh = rawDescriptors[offset + 4].toInt() and 0xFF
-                                val bcd = (bcdHigh shl 8) or bcdLow
+                                val bcd = read16BitLe(rawDescriptors, offset + 3)
                                 isUac2 = bcd >= 0x0200
                                 uacVersion = if (isUac2) "UAC 2.0" else "UAC 1.0"
+                            }
+                        }
+
+                        AC_INPUT_TERMINAL -> {
+                            if (length >= 8) {
+                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val termType = read16BitLe(rawDescriptors, offset + 4)
+                                if (termType == 0x0101) {
+                                    usbStreamingInputTerminals.add(id)
+                                }
+                                if (isUac2 && length >= 8) {
+                                    val cSourceId = rawDescriptors[offset + 7].toInt() and 0xFF
+                                    if (cSourceId > 0) inputTerminalClocks[id] = cSourceId
+                                }
                             }
                         }
 
@@ -114,21 +252,14 @@ object UacDescriptorParser {
                             }
                         }
 
-                        AC_MIXER_UNIT -> {
-                            if (length >= 6) {
-                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
-                                val nrInPins = rawDescriptors[offset + 4].toInt() and 0xFF
-                                val pins = mutableListOf<Int>()
-                                for (p in 0 until nrInPins) {
-                                    if (offset + 5 + p < offset + length) {
-                                        pins.add(rawDescriptors[offset + 5 + p].toInt() and 0xFF)
-                                    }
-                                }
-                                sourceGraph[id] = pins
+                        AC_CLOCK_SOURCE -> {
+                            if (isUac2 && length >= 8) {
+                                val clockId = rawDescriptors[offset + 3].toInt() and 0xFF
+                                clockSourceIds.add(clockId)
                             }
                         }
 
-                        AC_SELECTOR_UNIT -> {
+                        AC_MIXER_UNIT, AC_SELECTOR_UNIT -> {
                             if (length >= 6) {
                                 val id = rawDescriptors[offset + 3].toInt() and 0xFF
                                 val nrInPins = rawDescriptors[offset + 4].toInt() and 0xFF
@@ -155,37 +286,71 @@ object UacDescriptorParser {
                             }
                         }
                     }
-                } else if (currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING && subType == AS_FORMAT_TYPE) {
-                    if (!isUac2 && length >= 8) {
-                        val formatType = rawDescriptors[offset + 3].toInt() and 0xFF
-                        if (formatType == 0x01) {
-                            val bitResolution = rawDescriptors[offset + 6].toInt() and 0xFF
-                            if (bitResolution in 8..32) {
-                                maxBitDepth = maxOf(maxBitDepth, bitResolution)
+                } else if (currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING) {
+                    when (subType) {
+                        AS_GENERAL -> {
+                            if (!isUac2 && length >= 7) {
+                                pendingAlt.terminalLink = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val formatTag = read16BitLe(rawDescriptors, offset + 5)
+                                pendingAlt.isPcm = (formatTag == 0x0001)
+                            } else if (isUac2 && length >= 16) {
+                                pendingAlt.terminalLink = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val formatType = rawDescriptors[offset + 5].toInt() and 0xFF
+                                val bmFormats = read32BitLe(rawDescriptors, offset + 6)
+                                pendingAlt.isPcm = (formatType == 1 && (bmFormats and 0x01) != 0)
+                                val ch = rawDescriptors[offset + 10].toInt() and 0xFF
+                                if (ch in 1..8) pendingAlt.channels = ch
                             }
-                            val samFreqType = rawDescriptors[offset + 7].toInt() and 0xFF
-                            if (samFreqType == 0 && length >= 14) {
-                                val minRate = read24BitLe(rawDescriptors, offset + 8)
-                                val maxRate = read24BitLe(rawDescriptors, offset + 11)
-                                listOf(44100, 48000, 88200, 96000, 192000)
-                                    .filter { it in minRate..maxRate }
-                                    .forEach { sampleRates.add(it) }
-                            } else {
-                                for (i in 0 until samFreqType) {
-                                    val pos = offset + 8 + (i * 3)
-                                    if (pos + 3 <= offset + length) {
-                                        val rate = read24BitLe(rawDescriptors, pos)
-                                        if (rate in 8000..768000) {
-                                            sampleRates.add(rate)
+                        }
+
+                        AS_FORMAT_TYPE -> {
+                            if (!isUac2 && length >= 8) {
+                                val formatType = rawDescriptors[offset + 3].toInt() and 0xFF
+                                if (formatType == 0x01) {
+                                    val ch = rawDescriptors[offset + 4].toInt() and 0xFF
+                                    val subslot = rawDescriptors[offset + 5].toInt() and 0xFF
+                                    val bitResolution = rawDescriptors[offset + 6].toInt() and 0xFF
+                                    if (ch in 1..8) pendingAlt.channels = ch
+                                    if (subslot in 1..4) pendingAlt.subslotBytes = subslot
+                                    if (bitResolution in 8..32) {
+                                        pendingAlt.bitResolution = bitResolution
+                                        maxBitDepth = maxOf(maxBitDepth, bitResolution)
+                                    }
+                                    val samFreqType = rawDescriptors[offset + 7].toInt() and 0xFF
+                                    if (samFreqType == 0 && length >= 14) {
+                                        val minRate = read24BitLe(rawDescriptors, offset + 8)
+                                        val maxRate = read24BitLe(rawDescriptors, offset + 11)
+                                        listOf(44100, 48000, 88200, 96000, 192000)
+                                            .filter { it in minRate..maxRate }
+                                            .forEach {
+                                                sampleRates.add(it)
+                                                pendingAlt.sampleRates.add(it)
+                                            }
+                                    } else {
+                                        for (i in 0 until samFreqType) {
+                                            val pos = offset + 8 + (i * 3)
+                                            if (pos + 3 <= offset + length) {
+                                                val rate = read24BitLe(rawDescriptors, pos)
+                                                if (rate in 8000..768000) {
+                                                    sampleRates.add(rate)
+                                                    pendingAlt.sampleRates.add(rate)
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                            } else if (isUac2 && length >= 6) {
+                                val formatType = rawDescriptors[offset + 3].toInt() and 0xFF
+                                if (formatType == 0x01) {
+                                    val subslot = rawDescriptors[offset + 4].toInt() and 0xFF
+                                    val bitResolution = rawDescriptors[offset + 5].toInt() and 0xFF
+                                    if (subslot in 1..4) pendingAlt.subslotBytes = subslot
+                                    if (bitResolution in 8..32) {
+                                        pendingAlt.bitResolution = bitResolution
+                                        maxBitDepth = maxOf(maxBitDepth, bitResolution)
+                                    }
+                                }
                             }
-                        }
-                    } else if (isUac2 && length >= 6) {
-                        val bitResolution = rawDescriptors[offset + 5].toInt() and 0xFF
-                        if (bitResolution in 8..32) {
-                            maxBitDepth = maxOf(maxBitDepth, bitResolution)
                         }
                     }
                 }
@@ -193,8 +358,8 @@ object UacDescriptorParser {
 
             offset += length
         }
+        flushPendingAlt()
 
-        // Walk backward from Playback Output Terminals (Speakers / Headphones / Headset: 0x0301..0x03FF or 0x0402)
         val playbackUnitIds = collectPlaybackUnitIds(outputTerminals, sourceGraph)
 
         val featureUnits = rawFeatureUnits
@@ -215,12 +380,25 @@ object UacDescriptorParser {
             }
             .sortedByDescending { it.isPlaybackPath }
 
+        val playbackProfiles = streamProfiles
+            .filter { usbStreamingInputTerminals.isEmpty() || it.terminalLink in usbStreamingInputTerminals || it.terminalLink == 0 }
+            .ifEmpty { streamProfiles }
+            .sortedWith(
+                compareByDescending<UsbAudioStreamProfile> { it.channels == 2 }
+                    .thenByDescending { it.bitResolution == 24 }
+                    .thenByDescending { it.bitResolution }
+                    .thenBy { it.subslotBytes }
+            )
+
         return ParsedUacDescriptors(
             uacVersion = uacVersion,
             isUac2 = isUac2,
             featureUnits = featureUnits,
             supportedSampleRates = sampleRates.sorted(),
             maxBitDepth = maxBitDepth,
+            streamProfiles = playbackProfiles,
+            clockSourceIds = clockSourceIds.toList(),
+            acInterfaceNumbers = acInterfaceNumbers.toList(),
         )
     }
 
@@ -310,6 +488,14 @@ object UacDescriptorParser {
         val b1 = data[pos + 1].toInt() and 0xFF
         val b2 = data[pos + 2].toInt() and 0xFF
         return b0 or (b1 shl 8) or (b2 shl 16)
+    }
+
+    private fun read32BitLe(data: ByteArray, pos: Int): Int {
+        val b0 = data[pos].toInt() and 0xFF
+        val b1 = data[pos + 1].toInt() and 0xFF
+        val b2 = data[pos + 2].toInt() and 0xFF
+        val b3 = data[pos + 3].toInt() and 0xFF
+        return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
     }
 
     fun rawUacGainToDb(lo: Byte, hi: Byte): Float {

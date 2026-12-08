@@ -84,4 +84,60 @@ object PcmBoostProcessor {
         val limited = knee + headroom * tanh((over / headroom).toDouble()).toFloat()
         return if (sample >= 0f) limited else -limited
     }
+
+    fun resamplePcm16(
+        src: ByteArray,
+        srcLength: Int,
+        srcRate: Int,
+        dstRate: Int,
+        channels: Int,
+    ): ByteArray {
+        if (srcRate == dstRate || srcRate <= 0 || dstRate <= 0 || srcLength < channels * 2) {
+            return if (srcLength == src.size) src else src.copyOf(srcLength)
+        }
+        val ch = channels.coerceIn(1, 2)
+        val bytesPerFrame = ch * 2
+        val srcFrames = srcLength / bytesPerFrame
+        if (srcFrames < 2) return src.copyOf(srcLength)
+
+        val dstFrames = ((srcFrames.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
+        val out = ByteArray(dstFrames * bytesPerFrame)
+        val isLittleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
+
+        fun readSample(frame: Int, channel: Int): Float {
+            val idx = (frame * ch + channel) * 2
+            val s = if (isLittleEndian) {
+                ((src[idx + 1].toInt() shl 8) or (src[idx].toInt() and 0xFF)).toShort()
+            } else {
+                ((src[idx].toInt() shl 8) or (src[idx + 1].toInt() and 0xFF)).toShort()
+            }
+            return s.toFloat()
+        }
+
+        fun writeSample(dstFrame: Int, channel: Int, value: Float) {
+            val s = value.roundToInt().coerceIn(-32768, 32767)
+            val idx = (dstFrame * ch + channel) * 2
+            if (isLittleEndian) {
+                out[idx] = (s and 0xFF).toByte()
+                out[idx + 1] = ((s shr 8) and 0xFF).toByte()
+            } else {
+                out[idx] = ((s shr 8) and 0xFF).toByte()
+                out[idx + 1] = (s and 0xFF).toByte()
+            }
+        }
+
+        val ratio = (srcFrames - 1).toDouble() / (dstFrames - 1).coerceAtLeast(1)
+        for (df in 0 until dstFrames) {
+            val pos = df * ratio
+            val f0 = pos.toInt().coerceIn(0, srcFrames - 1)
+            val f1 = (f0 + 1).coerceAtMost(srcFrames - 1)
+            val frac = (pos - f0).toFloat()
+            for (c in 0 until ch) {
+                val s0 = readSample(f0, c)
+                val s1 = readSample(f1, c)
+                writeSample(df, c, s0 + (s1 - s0) * frac)
+            }
+        }
+        return out
+    }
 }

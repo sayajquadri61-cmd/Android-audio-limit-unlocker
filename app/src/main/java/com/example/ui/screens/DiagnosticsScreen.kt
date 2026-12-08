@@ -103,9 +103,9 @@ fun DiagnosticsScreen(
                         )
                     }
                     Text(
-                        text = "1. Global HAL DSP: Attaches native DynamicsProcessing + LoudnessEnhancer directly to AudioFlinger output mix (0 ms extra loopback buffer lag) so Spotify, YouTube, and games stay in sync.\n" +
-                            "2. USB Hardware Unlock: Reads USB Audio Class (UAC1/UAC2) Feature Unit dB registers and writes MAX (0 dB) hardware gain on USB headsets like HyperX Cloud III.\n" +
-                            "3. USB Direct Player: Plays local FLAC/WAV/MP3 tracks via Low-Latency AudioTrack and Android 14+ BIT_PERFECT mixer attributes.",
+                        text = "1. Global HAL DSP: Attaches DynamicsProcessing or Clean Loudness to Android's output mix (0 ms extra loopback lag). If your phone's USB HAL ignores global DSP, use DirectAmp's Browser or USB Player for direct 32-bit boost.\n" +
+                            "2. UAPP Hardware Unlock: Temporarily claims USB AudioControl EP0, unmutes and sets Feature Units to MAX (0 dB), then immediately re-attaches kernel snd-usb-audio via USBDEVFS_CONNECT.\n" +
+                            "3. UAPP Exclusive USB Direct: With Bit-Perfect Mode ON and USB permission granted, Test Sound and USB Player stream directly via native Isochronous USB URBs at 0 dB DAC hardware gain.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

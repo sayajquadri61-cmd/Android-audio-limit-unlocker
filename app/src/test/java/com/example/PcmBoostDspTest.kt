@@ -73,4 +73,15 @@ class PcmBoostDspTest {
             prevOut = out
         }
     }
+
+    @Test
+    fun `resamplePcm16 scales frame count accurately from 44100 to 48000`() {
+        val srcFrames = 441
+        val src = ByteArray(srcFrames * 4)
+        for (i in 0 until srcFrames) {
+            writeStereoSample(src, i * 4, 1000, -1000)
+        }
+        val resampled = PcmBoostProcessor.resamplePcm16(src, src.size, 44100, 48000, 2)
+        assertTrue("Expected ~480 stereo frames (1920 bytes), got ${resampled.size}", resampled.size == 480 * 4)
+    }
 }

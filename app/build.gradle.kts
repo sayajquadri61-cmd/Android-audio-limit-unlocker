@@ -68,6 +68,11 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
