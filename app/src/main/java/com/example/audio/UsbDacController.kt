@@ -320,15 +320,33 @@ class UsbDacController(
                     onKernelReattachedMaxVolume()
                     delay(550)
                     onKernelReattachedMaxVolume()
+
+                    // Re-verify whether Android AudioService/snd-usb-audio re-attenuated the DAC after binding
+                    var postReattachDropDb: Float? = null
+                    for (fu in playbackUnits) {
+                        val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }.distinct()
+                        val post = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+                        val cur = post.currentGainDb
+                        val max = post.maxGainDb ?: verifiedMaxDb ?: 0.0f
+                        if (cur != null && cur < max - 1.0f) {
+                            postReattachDropDb = cur
+                            verifiedGainDb = cur
+                            unlockedAny = false
+                            appendLog("WARNING: Android HAL reset FU#${fu.unitId} to $cur dB after re-attach")
+                        }
+                    }
+                    if (postReattachDropDb != null) {
+                        appendLog("Tip: Use System Audio Cast (UAPP Exclusive USB) to keep DAC locked at 0 dB")
+                    }
                 }
 
                 val statusText = when {
                     unlockedAny && reattachedAll ->
-                        "UAPP Unlocker: Hardware DAC set to ${verifiedGainDb ?: 0.0f} dB MAX & snd-usb-audio re-attached!"
+                        "UAPP Unlocker: Hardware DAC locked at ${verifiedGainDb ?: 0.0f} dB MAX & snd-usb-audio active!"
                     unlockedAny && !reattachedAll ->
-                        "Hardware DAC unlocked to ${verifiedGainDb ?: 0.0f} dB! Use UAPP USB Player below (or replug if system muted)."
+                        "Hardware DAC unlocked to ${verifiedGainDb ?: 0.0f} dB! Use System Cast or USB Player."
                     else ->
-                        "Kernel blocked EP0 write. Use USB Player Direct Mode or Clean HAL Boost."
+                        "Android USB HAL capped DAC mixer (${verifiedGainDb ?: "locked"} dB) — use System Audio Cast (Exclusive USB) for true Direct AUX 0 dB!"
                 }
 
                 val updated = UsbAudioDeviceInfo(
@@ -369,7 +387,11 @@ class UsbDacController(
      * claims AC + AS interfaces, unlocks Feature Unit to 0 dB MAX, activates AS altSetting,
      * configures UAC1/UAC2 sample rate, and starts the native C Isochronous URB ring thread.
      */
-    fun openExclusiveIsoSession(desiredSampleRateHz: Int): UsbExclusiveIsoSession? {
+    fun openExclusiveIsoSession(
+        desiredSampleRateHz: Int,
+        preferredBitDepth: Int = 24,
+        lowLatencyCast: Boolean = false,
+    ): UsbExclusiveIsoSession? {
         if (!NativeUsbAudioBridge.isLoaded) {
             appendLog("Native usbdevfs driver unavailable")
             return null
@@ -452,12 +474,22 @@ class UsbDacController(
                 return p.maxPacketSize >= bytesPerPacket
             }
 
-            val profile = parsed.streamProfiles.firstOrNull { p ->
+            val orderedProfiles = if (preferredBitDepth == 16) {
+                parsed.streamProfiles.sortedWith(
+                    compareByDescending<UsbAudioStreamProfile> { it.channels == 2 }
+                        .thenByDescending { it.bitResolution == 16 }
+                        .thenBy { it.subslotBytes }
+                )
+            } else {
+                parsed.streamProfiles
+            }
+
+            val profile = orderedProfiles.firstOrNull { p ->
                 (p.sampleRates.isEmpty() || desiredSampleRateHz in p.sampleRates) &&
                     canFitRate(p, desiredSampleRateHz)
-            } ?: parsed.streamProfiles.firstOrNull { p ->
+            } ?: orderedProfiles.firstOrNull { p ->
                 p.sampleRates.isEmpty() || desiredSampleRateHz in p.sampleRates
-            } ?: parsed.streamProfiles.first()
+            } ?: orderedProfiles.first()
 
             val activeRate = when {
                 profile.sampleRates.isEmpty() ->
@@ -527,6 +559,7 @@ class UsbDacController(
                 sampleRate = activeRate,
                 channels = profile.channels,
                 subslotBytes = profile.subslotBytes,
+                lowLatency = lowLatencyCast,
             )
 
             if (streamPtr == 0L) {

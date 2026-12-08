@@ -51,16 +51,19 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.AudioSettings
 import com.example.data.BUILTIN_EQ_PRESETS
+import com.example.data.CastOutputProfile
 import com.example.data.DspEngineMode
 import com.example.data.DspEngineState
 import com.example.data.EqPreset
 import com.example.data.OutputRouteInfo
 import com.example.data.PlayerState
 import com.example.data.SystemAudioTelemetry
+import com.example.data.SystemCastState
 import com.example.data.UsbAudioDeviceInfo
 import com.example.ui.components.GainArcGauge
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StereoPeakMeter
+import com.example.ui.components.SystemAudioCastCard
 import com.example.ui.components.TelemetryTile
 import com.example.ui.theme.AmberPeak
 import com.example.ui.theme.CoralClip
@@ -74,6 +77,7 @@ fun BoostConsoleScreen(
     telemetry: SystemAudioTelemetry,
     usbDevices: List<UsbAudioDeviceInfo>,
     playerState: PlayerState,
+    castState: SystemCastState,
     activeSessionCount: Int,
     activePlaybackStreams: Int,
     onToggleGlobalBoost: (Boolean) -> Unit,
@@ -85,6 +89,11 @@ fun BoostConsoleScreen(
     onUnlockUsbHardware: (String, Boolean) -> Unit,
     onTestAudioOutput: () -> Unit,
     onToggleCompatibilityMode: (Boolean) -> Unit,
+    onToggleSystemCast: () -> Unit,
+    onSelectCastProfile: (CastOutputProfile) -> Unit,
+    onToggleCastPreferExclusiveUsb: (Boolean) -> Unit,
+    onToggleForcePerAppHook: (Boolean) -> Unit,
+    onToggleCastMuteSpeaker: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val activeAccent = when {
@@ -335,8 +344,46 @@ fun BoostConsoleScreen(
                                 ),
                             )
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Direct Per-App USB Hook (Wavelet-Style)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Hooks Spotify, YT Music & game sessions before USB HAL bypass",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = settings.forcePerAppSessionHook,
+                                onCheckedChange = onToggleForcePerAppHook,
+                                modifier = Modifier.testTag("force_per_app_hook_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = CyanSignal,
+                                ),
+                            )
+                        }
                     }
                 }
+
+                // System Audio Cast (Screen Capture -> 24-bit/96kHz Converter -> USB DAC)
+                SystemAudioCastCard(
+                    settings = settings,
+                    castState = castState,
+                    onToggleCast = onToggleSystemCast,
+                    onSelectProfile = onSelectCastProfile,
+                    onTogglePreferExclusiveUsb = onToggleCastPreferExclusiveUsb,
+                    onToggleMuteSpeaker = onToggleCastMuteSpeaker,
+                )
 
                 // USB DAC & Connected Headset Card
                 Card(

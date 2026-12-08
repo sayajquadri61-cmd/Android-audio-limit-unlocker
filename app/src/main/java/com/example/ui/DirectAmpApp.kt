@@ -2,8 +2,11 @@ package com.example.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -142,6 +145,7 @@ fun DirectAmpApp(
     val usbDevices by viewModel.usbDevices.collectAsStateWithLifecycle()
     val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val castState by viewModel.castState.collectAsStateWithLifecycle()
     val activeSessionCount by viewModel.activeSessionCount.collectAsStateWithLifecycle()
     val activePlaybackStreams by viewModel.activePlaybackStreams.collectAsStateWithLifecycle()
 
@@ -279,6 +283,44 @@ fun DirectAmpApp(
         }
     }
 
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startSystemCast(result.resultCode, data)
+        }
+    }
+
+    val launchMediaProjectionCapture: () -> Unit = {
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    val recordAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchMediaProjectionCapture()
+        }
+    }
+
+    val toggleSystemCastWithPermissions: () -> Unit = {
+        if (castState.isCapturing) {
+            viewModel.stopSystemCast()
+        } else {
+            val hasRecordPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasRecordPerm) {
+                launchMediaProjectionCapture()
+            } else {
+                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
     val navigateToTab: (String) -> Unit = { route ->
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -373,6 +415,7 @@ fun DirectAmpApp(
                             telemetry = telemetry,
                             usbDevices = usbDevices,
                             playerState = playerState,
+                            castState = castState,
                             activeSessionCount = activeSessionCount,
                             activePlaybackStreams = activePlaybackStreams,
                             onToggleGlobalBoost = toggleBoostWithPermissionCheck,
@@ -384,6 +427,11 @@ fun DirectAmpApp(
                             onUnlockUsbHardware = viewModel::unlockUsbHardwareGain,
                             onTestAudioOutput = viewModel::playCalibrationTest,
                             onToggleCompatibilityMode = viewModel::setCompatibilityLoudnessOnly,
+                            onToggleSystemCast = toggleSystemCastWithPermissions,
+                            onSelectCastProfile = viewModel::setCastOutputProfile,
+                            onToggleCastPreferExclusiveUsb = viewModel::setCastPreferExclusiveUsb,
+                            onToggleForcePerAppHook = viewModel::setForcePerAppSessionHook,
+                            onToggleCastMuteSpeaker = viewModel::setCastMutePhoneSpeaker,
                         )
                     }
                     composable(ROUTE_BROWSER) {

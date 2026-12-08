@@ -57,6 +57,17 @@ val BUILTIN_EQ_PRESETS = listOf(
     ),
 )
 
+enum class CastOutputProfile(
+    val id: String,
+    val label: String,
+    val targetSampleRateHz: Int,
+    val targetBitDepth: Int,
+) {
+    HI_RES_24_96("hi_res_24_96", "24-bit / 96 kHz", 96000, 24),
+    STUDIO_24_48("studio_24_48", "24-bit / 48 kHz", 48000, 24),
+    LOW_LATENCY_16_48("low_lat_16_48", "16-bit / 48 kHz", 48000, 16),
+}
+
 data class AudioSettings(
     val isGlobalBoostEnabled: Boolean = false,
     val preampGainDb: Float = 6.5f,
@@ -68,6 +79,10 @@ data class AudioSettings(
     val isBitPerfectMode: Boolean = true,
     val isLowLatencyMode: Boolean = true,
     val useCompatibilityLoudnessOnly: Boolean = false,
+    val castOutputProfile: CastOutputProfile = CastOutputProfile.HI_RES_24_96,
+    val castPreferExclusiveUsb: Boolean = true,
+    val forcePerAppSessionHook: Boolean = true,
+    val castMutePhoneSpeaker: Boolean = false,
 )
 
 data class AudioTrackItem(
@@ -170,4 +185,17 @@ data class SystemAudioTelemetry(
     val currentMediaVolume: Int = 0,
     val maxMediaVolume: Int = 15,
     val volumePercentage: Int = 0,
+)
+
+data class SystemCastState(
+    val isCapturing: Boolean = false,
+    val isExclusiveUsbActive: Boolean = false,
+    val inputSampleRateHz: Int = 48000,
+    val outputSampleRateHz: Int = 96000,
+    val outputBitDepth: Int = 24,
+    val pipelineLatencyMs: Float = 0f,
+    val peakLeft: Float = 0f,
+    val peakRight: Float = 0f,
+    val statusDetail: String = "Ready — cast system audio through 24-bit/96 kHz Hi-Res converter",
+    val errorMessage: String? = null,
 )

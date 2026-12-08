@@ -12,6 +12,10 @@
     <string name="service_channel_desc">Keeps global zero-latency DSP boost and USB DAC playback active</string>
     <string name="service_notification_title">DirectAmp Engine Active</string>
     <string name="service_notification_stop">Stop Engine</string>
+    <string name="cast_channel_name">DirectAmp System Cast</string>
+    <string name="cast_channel_desc">Captures system audio through the 24-bit/96 kHz converter for your USB DAC</string>
+    <string name="cast_notification_title">System Audio Cast Active</string>
+    <string name="cast_notification_stop">Stop Cast</string>
 
     <string name="global_bypass_title">Global Volume Lock Bypass</string>
     <string name="global_bypass_subtitle">Zero-latency HAL pre-gain &amp; anti-clip limiter for all apps</string>

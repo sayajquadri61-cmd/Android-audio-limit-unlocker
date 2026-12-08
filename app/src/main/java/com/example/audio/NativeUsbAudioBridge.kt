@@ -3,7 +3,7 @@ package com.example.audio
 /**
  * JNI bridge to Linux usbdevfs (src/main/cpp/directamp_usb.c).
  * Enables UAPP-style kernel driver disconnect/reattach (USBDEVFS_CONNECT)
- * and direct USB Isochronous URB audio streaming without Android AudioFlinger.
+ * and direct USB Isochronous URB audio streaming in 16-bit or 24-bit packed PCM.
  */
 object NativeUsbAudioBridge {
 
@@ -37,6 +37,7 @@ object NativeUsbAudioBridge {
         sampleRate: Int,
         channels: Int,
         subslotBytes: Int,
+        lowLatency: Boolean = false,
     ): Long {
         if (!isLoaded || fd < 0) return 0L
         return nativeStartIsoStream(
@@ -47,12 +48,18 @@ object NativeUsbAudioBridge {
             sampleRate,
             channels,
             subslotBytes,
+            lowLatency,
         )
     }
 
     fun writeIsoPcm16(streamPtr: Long, pcm16: ByteArray, byteLength: Int): Int {
         if (!isLoaded || streamPtr == 0L) return -1
         return nativeWriteIsoPcm16(streamPtr, pcm16, byteLength)
+    }
+
+    fun writeIsoPcm24(streamPtr: Long, pcm24Packed: ByteArray, byteLength: Int): Int {
+        if (!isLoaded || streamPtr == 0L) return -1
+        return nativeWriteIsoPcm24(streamPtr, pcm24Packed, byteLength)
     }
 
     fun drainIsoStream(streamPtr: Long) {
@@ -76,9 +83,11 @@ object NativeUsbAudioBridge {
         sampleRate: Int,
         channels: Int,
         subslotBytes: Int,
+        lowLatency: Boolean,
     ): Long
 
     private external fun nativeWriteIsoPcm16(streamPtr: Long, pcm16: ByteArray, byteLength: Int): Int
+    private external fun nativeWriteIsoPcm24(streamPtr: Long, pcm24Packed: ByteArray, byteLength: Int): Int
     private external fun nativeDrainIsoStream(streamPtr: Long)
     private external fun nativeStopIsoStream(streamPtr: Long)
 }

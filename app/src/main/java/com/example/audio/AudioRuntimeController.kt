@@ -42,6 +42,10 @@ class AudioRuntimeController private constructor(private val appContext: Context
         isDirectPlayerActive = active
         reapplySession0Dsp()
     }
+    val systemCastManager: SystemCastManager = SystemCastManager(appContext, routeMonitor, usbController) { active ->
+        isSystemCastActive = active
+        reapplySession0Dsp()
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val externalSessionEngines = ConcurrentHashMap<Int, GlobalDspEngine>()
@@ -60,6 +64,9 @@ class AudioRuntimeController private constructor(private val appContext: Context
     @Volatile
     private var isBrowserForeground = false
 
+    @Volatile
+    private var isSystemCastActive = false
+
     fun setBrowserForegroundActive(active: Boolean) {
         if (isBrowserForeground != active) {
             isBrowserForeground = active
@@ -67,18 +74,47 @@ class AudioRuntimeController private constructor(private val appContext: Context
         }
     }
 
+    fun startSystemCast(resultCode: Int, resultData: Intent) {
+        val intent = Intent(appContext, SystemCastService::class.java).apply {
+            action = SystemCastService.ACTION_START_CAST
+            putExtra(SystemCastService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(SystemCastService.EXTRA_RESULT_DATA, resultData)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.startService(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun stopSystemCast() {
+        systemCastManager.stopCapture()
+        val intent = Intent(appContext, SystemCastService::class.java).apply {
+            action = SystemCastService.ACTION_STOP_CAST
+        }
+        try {
+            appContext.startService(intent)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun reapplySession0Dsp() {
-        val suppressSession0 = isDirectPlayerActive || isBrowserForeground
+        val suppressSession0 = isDirectPlayerActive || isBrowserForeground || isSystemCastActive
         val effectiveSettings = if (suppressSession0) {
             latestSettings.copy(isGlobalBoostEnabled = false)
         } else {
             latestSettings
         }
         val session0State = globalDsp.applySettings(effectiveSettings)
-        val needsPerSessionFallback =
-            !suppressSession0 && session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+        val attachPerApp = !suppressSession0 && (
+            latestSettings.forcePerAppSessionHook ||
+                session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+            )
         externalSessionEngines.values.forEach { engine ->
-            if (needsPerSessionFallback) {
+            if (attachPerApp) {
                 engine.applySettings(latestSettings)
             } else {
                 engine.releaseEffects()
@@ -95,17 +131,17 @@ class AudioRuntimeController private constructor(private val appContext: Context
             when (intent.action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
                     val engine = externalSessionEngines.getOrPut(sessionId) { GlobalDspEngine(sessionId) }
-                    val needsPerSessionFallback =
+                    val attachPerApp = latestSettings.forcePerAppSessionHook ||
                         globalDsp.state.value.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
-                    if (needsPerSessionFallback) {
+                    if (attachPerApp) {
                         engine.applySettings(latestSettings)
                     } else {
                         engine.releaseEffects()
                     }
                     _activeSessionCount.value = externalSessionEngines.size
                     usbController.appendLog(
-                        if (needsPerSessionFallback) "Attached fallback HAL DSP to $pkg (session #$sessionId)"
-                        else "Observed $pkg (session #$sessionId) — covered by session-0 DSP"
+                        if (attachPerApp) "Hooked Direct AUX HAL DSP on $pkg (session #$sessionId)"
+                        else "Observed $pkg (session #$sessionId)"
                     )
                 }
 
@@ -136,6 +172,7 @@ class AudioRuntimeController private constructor(private val appContext: Context
                 latestSettings = settings
                 reapplySession0Dsp()
                 directPlayer.updateSettings(settings)
+                systemCastManager.updateSettings(settings)
                 syncForegroundService(settings)
             }
         }

@@ -23,6 +23,7 @@ class GlobalDspEngine(
 
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var currentPreEqActive: Boolean = false
 
     private val _state = MutableStateFlow(DspEngineState(sessionId = sessionId))
     val state: StateFlow<DspEngineState> = _state.asStateFlow()
@@ -47,26 +48,32 @@ class GlobalDspEngine(
         var dynamicsError: String? = null
         val combinedPreampDb = (settings.preampGainDb + settings.loudnessBoostMb / 100f).coerceIn(0f, 15.0f)
 
+        val needsEq = settings.eqBandGainsDb.any { kotlin.math.abs(it) >= 0.05f }
         if (!settings.useCompatibilityLoudnessOnly && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                val dp = ensureDynamicsProcessing()
+                if (dynamicsProcessing != null && currentPreEqActive != needsEq) {
+                    releaseDynamicsOnly()
+                }
+                val dp = ensureDynamicsProcessing(enablePreEq = needsEq)
                 if (dp != null) {
                     if (!dp.enabled) {
                         dp.enabled = true
                     }
                     dp.setInputGainAllChannelsTo(combinedPreampDb)
 
-                    val bandCount = EQ_BAND_FREQUENCIES.size
-                    val eq = DynamicsProcessing.Eq(true, true, bandCount)
-                    for (i in 0 until bandCount) {
-                        val band = DynamicsProcessing.EqBand(
-                            true,
-                            EQ_BAND_FREQUENCIES[i],
-                            settings.eqBandGainsDb.getOrElse(i) { 0f }.coerceIn(-12f, 12f),
-                        )
-                        eq.setBand(i, band)
+                    if (needsEq) {
+                        val bandCount = EQ_BAND_FREQUENCIES.size
+                        val eq = DynamicsProcessing.Eq(true, true, bandCount)
+                        for (i in 0 until bandCount) {
+                            val band = DynamicsProcessing.EqBand(
+                                true,
+                                EQ_BAND_FREQUENCIES[i],
+                                settings.eqBandGainsDb.getOrElse(i) { 0f }.coerceIn(-12f, 12f),
+                            )
+                            eq.setBand(i, band)
+                        }
+                        dp.setPreEqAllChannelsTo(eq)
                     }
-                    dp.setPreEqAllChannelsTo(eq)
 
                     val safeThreshold = settings.limiterThresholdDb.coerceIn(-6.0f, -0.8f)
                     val limiter = DynamicsProcessing.Limiter(
@@ -157,7 +164,7 @@ class GlobalDspEngine(
         return newState
     }
 
-    private fun ensureDynamicsProcessing(): DynamicsProcessing? {
+    private fun ensureDynamicsProcessing(enablePreEq: Boolean): DynamicsProcessing? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         dynamicsProcessing?.let { return it }
 
@@ -165,8 +172,8 @@ class GlobalDspEngine(
             val builder = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
                 2,
-                true,
-                EQ_BAND_FREQUENCIES.size,
+                enablePreEq,
+                if (enablePreEq) EQ_BAND_FREQUENCIES.size else 0,
                 false,
                 0,
                 false,
@@ -180,10 +187,15 @@ class GlobalDspEngine(
         }
 
         val instance = try {
-            DynamicsProcessing(0, sessionId, buildConfig(10.0f))
+            DynamicsProcessing(10000, sessionId, buildConfig(10.0f))
         } catch (_: Exception) {
-            DynamicsProcessing(0, sessionId, buildConfig(null))
+            try {
+                DynamicsProcessing(10000, sessionId, buildConfig(null))
+            } catch (_: Exception) {
+                DynamicsProcessing(0, sessionId, buildConfig(null))
+            }
         }
+        currentPreEqActive = enablePreEq
         return instance.also {
             dynamicsProcessing = it
         }

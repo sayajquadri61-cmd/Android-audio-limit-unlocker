@@ -27,6 +27,10 @@ class AudioSettingsRepository(private val context: Context) {
         val BIT_PERFECT_MODE = booleanPreferencesKey("bit_perfect_mode")
         val LOW_LATENCY_MODE = booleanPreferencesKey("low_latency_mode")
         val COMPAT_LOUDNESS_ONLY = booleanPreferencesKey("compat_loudness_only")
+        val CAST_OUTPUT_PROFILE = stringPreferencesKey("cast_output_profile")
+        val CAST_PREFER_EXCLUSIVE_USB = booleanPreferencesKey("cast_prefer_exclusive_usb")
+        val FORCE_PER_APP_SESSION_HOOK = booleanPreferencesKey("force_per_app_session_hook")
+        val CAST_MUTE_PHONE_SPEAKER = booleanPreferencesKey("cast_mute_phone_speaker")
     }
 
     val settingsFlow: Flow<AudioSettings> = context.audioDataStore.data.map { prefs ->
@@ -48,6 +52,12 @@ class AudioSettingsRepository(private val context: Context) {
             isBitPerfectMode = prefs[Keys.BIT_PERFECT_MODE] ?: true,
             isLowLatencyMode = prefs[Keys.LOW_LATENCY_MODE] ?: true,
             useCompatibilityLoudnessOnly = prefs[Keys.COMPAT_LOUDNESS_ONLY] ?: false,
+            castOutputProfile = CastOutputProfile.entries.firstOrNull {
+                it.id == prefs[Keys.CAST_OUTPUT_PROFILE]
+            } ?: CastOutputProfile.HI_RES_24_96,
+            castPreferExclusiveUsb = prefs[Keys.CAST_PREFER_EXCLUSIVE_USB] ?: true,
+            forcePerAppSessionHook = prefs[Keys.FORCE_PER_APP_SESSION_HOOK] ?: true,
+            castMutePhoneSpeaker = prefs[Keys.CAST_MUTE_PHONE_SPEAKER] ?: false,
         )
     }
 
@@ -119,5 +129,21 @@ class AudioSettingsRepository(private val context: Context) {
 
     suspend fun setCompatibilityLoudnessOnly(enabled: Boolean) {
         context.audioDataStore.edit { it[Keys.COMPAT_LOUDNESS_ONLY] = enabled }
+    }
+
+    suspend fun setCastOutputProfile(profile: CastOutputProfile) {
+        context.audioDataStore.edit { it[Keys.CAST_OUTPUT_PROFILE] = profile.id }
+    }
+
+    suspend fun setCastPreferExclusiveUsb(prefer: Boolean) {
+        context.audioDataStore.edit { it[Keys.CAST_PREFER_EXCLUSIVE_USB] = prefer }
+    }
+
+    suspend fun setForcePerAppSessionHook(enabled: Boolean) {
+        context.audioDataStore.edit { it[Keys.FORCE_PER_APP_SESSION_HOOK] = enabled }
+    }
+
+    suspend fun setCastMutePhoneSpeaker(mute: Boolean) {
+        context.audioDataStore.edit { it[Keys.CAST_MUTE_PHONE_SPEAKER] = mute }
     }
 }

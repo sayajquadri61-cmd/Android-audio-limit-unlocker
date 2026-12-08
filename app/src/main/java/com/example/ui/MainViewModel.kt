@@ -1,15 +1,18 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioRuntimeController
 import com.example.data.AudioSettings
+import com.example.data.CastOutputProfile
 import com.example.data.DspEngineState
 import com.example.data.EqPreset
 import com.example.data.PlayerState
 import com.example.data.SystemAudioTelemetry
+import com.example.data.SystemCastState
 import com.example.data.UsbAudioDeviceInfo
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +46,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val activePlaybackStreams: StateFlow<Int> = controller.activePlaybackStreams
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val castState: StateFlow<SystemCastState> = controller.systemCastManager.state
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SystemCastState())
 
     fun setGlobalBoostEnabled(enabled: Boolean) {
         viewModelScope.launch {
@@ -161,5 +167,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setBrowserForegroundActive(active: Boolean) {
         controller.setBrowserForegroundActive(active)
+    }
+
+    fun setCastOutputProfile(profile: CastOutputProfile) {
+        viewModelScope.launch {
+            controller.settingsRepository.setCastOutputProfile(profile)
+        }
+    }
+
+    fun setCastPreferExclusiveUsb(prefer: Boolean) {
+        viewModelScope.launch {
+            controller.settingsRepository.setCastPreferExclusiveUsb(prefer)
+        }
+    }
+
+    fun setForcePerAppSessionHook(enabled: Boolean) {
+        viewModelScope.launch {
+            controller.settingsRepository.setForcePerAppSessionHook(enabled)
+        }
+    }
+
+    fun setCastMutePhoneSpeaker(mute: Boolean) {
+        viewModelScope.launch {
+            controller.settingsRepository.setCastMutePhoneSpeaker(mute)
+        }
+    }
+
+    fun startSystemCast(resultCode: Int, data: Intent) {
+        controller.startSystemCast(resultCode, data)
+    }
+
+    fun stopSystemCast() {
+        controller.stopSystemCast()
     }
 }
