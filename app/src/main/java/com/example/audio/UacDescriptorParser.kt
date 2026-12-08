@@ -229,7 +229,9 @@ object UacDescriptorParser {
         sourceGraph: Map<Int, List<Int>>,
     ): Set<Int> {
         val playbackTerms = outputTerminals.filter {
-            it.terminalType in 0x0300..0x03FF || it.terminalType == 0x0402
+            it.terminalType in 0x0300..0x03FF ||
+                it.terminalType in 0x0400..0x04FF ||
+                it.terminalType in 0x0600..0x06FF
         }
         val visited = mutableSetOf<Int>()
         val stack = ArrayDeque<Int>()

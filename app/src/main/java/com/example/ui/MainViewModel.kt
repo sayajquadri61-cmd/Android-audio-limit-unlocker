@@ -104,6 +104,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setCompatibilityLoudnessOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            controller.settingsRepository.setCompatibilityLoudnessOnly(enabled)
+        }
+    }
+
     fun setMediaVolume(index: Int) {
         controller.routeMonitor.setMediaVolume(index)
     }

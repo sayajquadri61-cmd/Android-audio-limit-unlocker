@@ -26,6 +26,7 @@ class AudioSettingsRepository(private val context: Context) {
         val PRESET_ID = stringPreferencesKey("preset_id")
         val BIT_PERFECT_MODE = booleanPreferencesKey("bit_perfect_mode")
         val LOW_LATENCY_MODE = booleanPreferencesKey("low_latency_mode")
+        val COMPAT_LOUDNESS_ONLY = booleanPreferencesKey("compat_loudness_only")
     }
 
     val settingsFlow: Flow<AudioSettings> = context.audioDataStore.data.map { prefs ->
@@ -42,10 +43,11 @@ class AudioSettingsRepository(private val context: Context) {
             loudnessBoostMb = (prefs[Keys.LOUDNESS_BOOST_MB] ?: defaultPreset.loudnessBoostMb).coerceIn(0, 1200),
             eqBandGainsDb = parsedBands,
             isLimiterEnabled = prefs[Keys.LIMITER_ENABLED] ?: true,
-            limiterThresholdDb = (prefs[Keys.LIMITER_THRESHOLD_DB] ?: -0.5f).coerceIn(-6f, 0f),
+            limiterThresholdDb = (prefs[Keys.LIMITER_THRESHOLD_DB] ?: -1.0f).coerceIn(-6f, 0f),
             selectedPresetId = prefs[Keys.PRESET_ID] ?: defaultPreset.id,
             isBitPerfectMode = prefs[Keys.BIT_PERFECT_MODE] ?: true,
             isLowLatencyMode = prefs[Keys.LOW_LATENCY_MODE] ?: true,
+            useCompatibilityLoudnessOnly = prefs[Keys.COMPAT_LOUDNESS_ONLY] ?: false,
         )
     }
 
@@ -113,5 +115,9 @@ class AudioSettingsRepository(private val context: Context) {
 
     suspend fun setLowLatencyMode(enabled: Boolean) {
         context.audioDataStore.edit { it[Keys.LOW_LATENCY_MODE] = enabled }
+    }
+
+    suspend fun setCompatibilityLoudnessOnly(enabled: Boolean) {
+        context.audioDataStore.edit { it[Keys.COMPAT_LOUDNESS_ONLY] = enabled }
     }
 }

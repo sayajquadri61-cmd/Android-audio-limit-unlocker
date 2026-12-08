@@ -33,6 +33,7 @@ import kotlin.math.roundToInt
 class UsbDirectPlayer(
     private val context: Context,
     private val routeMonitor: AudioRouteMonitor,
+    private val isSession0DspActive: () -> Boolean = { false },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -42,7 +43,6 @@ class UsbDirectPlayer(
     private var playbackJob: Job? = null
     private var activeTrack: AudioTrack? = null
     private var activeUsbDevice: AudioDeviceInfo? = null
-    private var sessionDsp: GlobalDspEngine? = null
     private var latestSettings = AudioSettings()
 
     @Volatile
@@ -53,9 +53,6 @@ class UsbDirectPlayer(
 
     fun updateSettings(settings: AudioSettings) {
         latestSettings = settings
-        if (!_state.value.isBitPerfectActive) {
-            sessionDsp?.applySettings(settings, forceEnable = settings.isGlobalBoostEnabled)
-        }
     }
 
     fun addTracks(uris: List<Uri>) {
@@ -241,10 +238,11 @@ class UsbDirectPlayer(
                 activeTrack = track
                 track.play()
 
-                val chunkFrames = 480 // 10ms @ 48kHz
+                val chunkFrames = 960 // 20ms @ 48kHz for glitch-free streaming
                 val pcm = ByteArray(chunkFrames * 4)
                 val totalFrames = (sampleRate * durationMs / 1000L).toInt()
                 var frameCursor = 0
+                var lastUiUpdateMs = 0L
                 val isLittleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
 
                 while (coroutineContextIsActive() && frameCursor < totalFrames) {
@@ -278,7 +276,9 @@ class UsbDirectPlayer(
                     }
 
                     val byteLen = framesThisChunk * 4
-                    val (peakL, peakR) = if (!_state.value.isBitPerfectActive && latestSettings.isGlobalBoostEnabled) {
+                    val applyPcmBoost = latestSettings.isGlobalBoostEnabled &&
+                        (_state.value.isBitPerfectActive || !isSession0DspActive())
+                    val (peakL, peakR) = if (applyPcmBoost) {
                         PcmBoostProcessor.processAndBoostPcm16(
                             pcm = pcm,
                             length = byteLen,
@@ -287,17 +287,21 @@ class UsbDirectPlayer(
                             limiterThresholdDb = latestSettings.limiterThresholdDb,
                         )
                     } else {
-                        computeStereoPeaks(pcm, 2)
+                        computeStereoPeaks(pcm, 2, byteLen)
                     }
 
                     track.write(pcm, 0, byteLen, AudioTrack.WRITE_BLOCKING)
                     frameCursor += framesThisChunk
-                    _state.update {
-                        it.copy(
-                            positionMs = (frameCursor * 1000L) / sampleRate,
-                            peakLeft = peakL,
-                            peakRight = peakR,
-                        )
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastUiUpdateMs >= 66L) {
+                        lastUiUpdateMs = nowMs
+                        _state.update {
+                            it.copy(
+                                positionMs = (frameCursor * 1000L) / sampleRate,
+                                peakLeft = peakL,
+                                peakRight = peakR,
+                            )
+                        }
                     }
                 }
 
@@ -369,6 +373,8 @@ class UsbDirectPlayer(
             val bufferInfo = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
+            var pcmScratch = ByteArray(16384)
+            var lastUiUpdateMs = 0L
 
             while (coroutineContextIsActive() && !sawOutputEos) {
                 val requestedSeek = seekTargetMs
@@ -415,31 +421,41 @@ class UsbDirectPlayer(
                         if (outBuf != null && bufferInfo.size > 0) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val pcmBytes = ByteArray(bufferInfo.size)
-                            outBuf.get(pcmBytes)
+                            val size = bufferInfo.size
+                            if (pcmScratch.size < size) {
+                                pcmScratch = ByteArray(size)
+                            }
+                            outBuf.get(pcmScratch, 0, size)
 
-                            val (peakL, peakR) = if (!(_state.value.isBitPerfectActive) && latestSettings.isGlobalBoostEnabled && channelCount == 2) {
+                            val applyPcmBoost = latestSettings.isGlobalBoostEnabled &&
+                                channelCount == 2 &&
+                                (_state.value.isBitPerfectActive || !isSession0DspActive())
+                            val (peakL, peakR) = if (applyPcmBoost) {
                                 PcmBoostProcessor.processAndBoostPcm16(
-                                    pcm = pcmBytes,
-                                    length = pcmBytes.size,
+                                    pcm = pcmScratch,
+                                    length = size,
                                     gainDb = latestSettings.preampGainDb,
                                     limiterEnabled = latestSettings.isLimiterEnabled,
                                     limiterThresholdDb = latestSettings.limiterThresholdDb,
                                 )
                             } else {
-                                computeStereoPeaks(pcmBytes, channelCount)
+                                computeStereoPeaks(pcmScratch, channelCount, size)
                             }
-                            audioTrack.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+                            audioTrack.write(pcmScratch, 0, size, AudioTrack.WRITE_BLOCKING)
 
-                            val posMs = (bufferInfo.presentationTimeUs / 1000L)
-                                .coerceIn(0L, (durationUs / 1000L).coerceAtLeast(track.durationMs))
-                            _state.update {
-                                it.copy(
-                                    positionMs = posMs,
-                                    durationMs = (durationUs / 1000L).coerceAtLeast(track.durationMs),
-                                    peakLeft = peakL,
-                                    peakRight = peakR,
-                                )
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUiUpdateMs >= 66L) {
+                                lastUiUpdateMs = nowMs
+                                val posMs = (bufferInfo.presentationTimeUs / 1000L)
+                                    .coerceIn(0L, (durationUs / 1000L).coerceAtLeast(track.durationMs))
+                                _state.update {
+                                    it.copy(
+                                        positionMs = posMs,
+                                        durationMs = (durationUs / 1000L).coerceAtLeast(track.durationMs),
+                                        peakLeft = peakL,
+                                        peakRight = peakR,
+                                    )
+                                }
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -530,8 +546,8 @@ class UsbDirectPlayer(
         }
 
         val minBufSize = AudioTrack.getMinBufferSize(sampleRateHz, channelMask, encoding)
-            .coerceAtLeast(4096)
-        val bufferSize = if (latestSettings.isLowLatencyMode) minBufSize else minBufSize * 2
+            .coerceAtLeast(8192)
+        val bufferSize = if (latestSettings.isLowLatencyMode) minBufSize * 2 else minBufSize * 4
 
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -557,16 +573,6 @@ class UsbDirectPlayer(
         val track = builder.build()
         if (usbDevice != null) {
             track.preferredDevice = usbDevice
-        }
-
-        if (!bitPerfectApplied) {
-            sessionDsp?.releaseEffects()
-            sessionDsp = GlobalDspEngine(track.audioSessionId).apply {
-                applySettings(latestSettings, forceEnable = latestSettings.isGlobalBoostEnabled)
-            }
-        } else {
-            sessionDsp?.releaseEffects()
-            sessionDsp = null
         }
 
         val bytesPerFrame = 2 * channelCount.coerceAtLeast(1)
@@ -596,8 +602,6 @@ class UsbDirectPlayer(
     }
 
     private fun cleanupTrack() {
-        sessionDsp?.releaseEffects()
-        sessionDsp = null
         activeUsbDevice?.let { routeMonitor.clearBitPerfectMixer(it) }
         activeUsbDevice = null
         try {
@@ -609,21 +613,21 @@ class UsbDirectPlayer(
         activeTrack = null
     }
 
-    private fun computeStereoPeaks(pcm: ByteArray, channelCount: Int): Pair<Float, Float> {
-        if (pcm.size < 4) return 0f to 0f
+    private fun computeStereoPeaks(pcm: ByteArray, channelCount: Int, length: Int = pcm.size): Pair<Float, Float> {
+        if (length < 4) return 0f to 0f
         val isLittleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
         var maxL = 0
         var maxR = 0
         val step = (channelCount.coerceAtLeast(1)) * 2
         var i = 0
-        while (i + 1 < pcm.size) {
+        while (i + 1 < length) {
             val lSample = if (isLittleEndian) {
                 ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
             } else {
                 ((pcm[i].toInt() shl 8) or (pcm[i + 1].toInt() and 0xFF)).toShort().toInt()
             }
             maxL = maxOf(maxL, abs(lSample))
-            if (channelCount >= 2 && i + 3 < pcm.size) {
+            if (channelCount >= 2 && i + 3 < length) {
                 val rSample = if (isLittleEndian) {
                     ((pcm[i + 3].toInt() shl 8) or (pcm[i + 2].toInt() and 0xFF)).toShort().toInt()
                 } else {

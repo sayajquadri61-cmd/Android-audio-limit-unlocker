@@ -23,12 +23,24 @@ class WebAudioBoostScriptTest {
     }
 
     @Test
-    fun `generates unity gain when boost disabled`() {
-        val settings = AudioSettings(
+    fun `generates unity gain when boost disabled or HAL handles gain`() {
+        val disabledSettings = AudioSettings(
             isGlobalBoostEnabled = false,
             preampGainDb = 12.0f,
         )
-        val js = WebAudioBoostScript.buildAttachAndSyncScript(settings)
-        assertTrue(js.contains("1.000"))
+        val jsOff = WebAudioBoostScript.buildAttachAndSyncScript(disabledSettings)
+        assertTrue(jsOff.contains("1.000"))
+        assertTrue(jsOff.contains("latencyHint: 'playback'"))
+
+        val halActiveSettings = AudioSettings(
+            isGlobalBoostEnabled = true,
+            preampGainDb = 12.0f,
+        )
+        val jsNoDouble = WebAudioBoostScript.buildAttachAndSyncScript(
+            settings = halActiveSettings,
+            applyGainBoost = false,
+            applyEqBoost = false,
+        )
+        assertTrue(jsNoDouble.contains("1.000"))
     }
 }

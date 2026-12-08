@@ -63,10 +63,11 @@ data class AudioSettings(
     val loudnessBoostMb: Int = 450,
     val eqBandGainsDb: List<Float> = BUILTIN_EQ_PRESETS.first().bandGainsDb,
     val isLimiterEnabled: Boolean = true,
-    val limiterThresholdDb: Float = -0.5f,
+    val limiterThresholdDb: Float = -1.0f,
     val selectedPresetId: String = BUILTIN_EQ_PRESETS.first().id,
     val isBitPerfectMode: Boolean = true,
     val isLowLatencyMode: Boolean = true,
+    val useCompatibilityLoudnessOnly: Boolean = false,
 )
 
 data class AudioTrackItem(
@@ -136,6 +137,7 @@ data class UsbAudioDeviceInfo(
     val maxBitDepth: Int,
     val lastActionStatus: String,
     val isHardwareUnlocked: Boolean,
+    val isKernelDriverLocked: Boolean = false,
 )
 
 data class PlayerState(

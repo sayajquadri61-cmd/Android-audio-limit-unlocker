@@ -54,4 +54,23 @@ class PcmBoostDspTest {
         assertTrue("Hot sample should be soft-limited without wraparound", limitedLoud in 20000..32767)
         assertTrue("Reported stereo peaks must be normalized", abs(peakL - peakR) < 0.05f && peakL <= 1.0f)
     }
+
+    @Test
+    fun `soft limiter output is monotonic across knee with no crossover jump`() {
+        var prevOut = 0
+        for (sample in 1000..30000 step 500) {
+            val pcm = ByteArray(4)
+            writeStereoSample(pcm, 0, sample.toShort(), sample.toShort())
+            PcmBoostProcessor.processAndBoostPcm16(
+                pcm = pcm,
+                length = pcm.size,
+                gainDb = 10.0f,
+                limiterEnabled = true,
+                limiterThresholdDb = -1.0f,
+            )
+            val out = readLeftSample(pcm, 0).toInt()
+            assertTrue("Output must never drop discontinuously as input rises ($out < $prevOut)", out >= prevOut)
+            prevOut = out
+        }
+    }
 }

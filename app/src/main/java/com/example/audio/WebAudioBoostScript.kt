@@ -11,18 +11,22 @@ import kotlin.math.pow
  */
 object WebAudioBoostScript {
 
-    fun buildAttachAndSyncScript(settings: AudioSettings): String {
+    fun buildAttachAndSyncScript(
+        settings: AudioSettings,
+        applyGainBoost: Boolean = true,
+        applyEqBoost: Boolean = true,
+    ): String {
         val active = settings.isGlobalBoostEnabled
-        val linearGain = if (active) {
-            10.0.pow(settings.preampGainDb / 20.0).toFloat().coerceIn(1f, 6.0f)
+        val linearGain = if (active && applyGainBoost) {
+            10.0.pow(settings.preampGainDb / 20.0).toFloat().coerceIn(1f, 4.0f)
         } else {
             1.0f
         }
-        val limiterThreshold = settings.limiterThresholdDb.coerceIn(-12f, 0f)
+        val limiterThreshold = settings.limiterThresholdDb.coerceIn(-12f, -1.0f)
         val eqJson = settings.eqBandGainsDb
             .take(EQ_BAND_FREQUENCIES.size)
             .joinToString(prefix = "[", postfix = "]") { gain ->
-                if (active) String.format(java.util.Locale.US, "%.2f", gain) else "0.00"
+                if (active && applyEqBoost) String.format(java.util.Locale.US, "%.2f", gain) else "0.00"
             }
 
         return """
@@ -45,7 +49,7 @@ object WebAudioBoostScript {
                   if (!da.ctx) {
                     var AC = window.AudioContext || window.webkitAudioContext;
                     if (!AC) return false;
-                    da.ctx = new AC({ latencyHint: 'interactive' });
+                    da.ctx = new AC({ latencyHint: 'playback' });
                     da.masterGain = da.ctx.createGain();
                     da.filters = da.freqs.map(function(f, idx) {
                       var bq = da.ctx.createBiquadFilter();
@@ -56,11 +60,11 @@ object WebAudioBoostScript {
                       return bq;
                     });
                     da.limiter = da.ctx.createDynamicsCompressor();
-                    da.limiter.threshold.value = -0.5;
-                    da.limiter.knee.value = 6.0;
-                    da.limiter.ratio.value = 12.0;
-                    da.limiter.attack.value = 0.002;
-                    da.limiter.release.value = 0.06;
+                    da.limiter.threshold.value = -1.5;
+                    da.limiter.knee.value = 4.0;
+                    da.limiter.ratio.value = 20.0;
+                    da.limiter.attack.value = 0.001;
+                    da.limiter.release.value = 0.08;
 
                     var node = da.masterGain;
                     for (var i = 0; i < da.filters.length; i++) {
@@ -116,14 +120,14 @@ object WebAudioBoostScript {
 
                 if (da.ctx && da.masterGain) {
                   var now = da.ctx.currentTime;
-                  da.masterGain.gain.setTargetAtTime(${String.format(java.util.Locale.US, "%.3f", linearGain)}, now, 0.015);
+                  da.masterGain.gain.setTargetAtTime(${String.format(java.util.Locale.US, "%.3f", linearGain)}, now, 0.02);
                   var eqVals = $eqJson;
                   for (var j = 0; j < da.filters.length && j < eqVals.length; j++) {
-                    da.filters[j].gain.setTargetAtTime(eqVals[j], now, 0.015);
+                    da.filters[j].gain.setTargetAtTime(eqVals[j], now, 0.02);
                   }
                   if (da.limiter) {
-                    da.limiter.threshold.setTargetAtTime(${if (settings.isLimiterEnabled) String.format(java.util.Locale.US, "%.2f", limiterThreshold) else "0.0"}, now, 0.015);
-                    da.limiter.ratio.setTargetAtTime(${if (settings.isLimiterEnabled) "12.0" else "1.0"}, now, 0.015);
+                    da.limiter.threshold.setTargetAtTime(${if (settings.isLimiterEnabled) String.format(java.util.Locale.US, "%.2f", limiterThreshold) else "0.0"}, now, 0.02);
+                    da.limiter.ratio.setTargetAtTime(${if (settings.isLimiterEnabled) "20.0" else "1.0"}, now, 0.02);
                   }
                 }
                 return da.hookedCount;

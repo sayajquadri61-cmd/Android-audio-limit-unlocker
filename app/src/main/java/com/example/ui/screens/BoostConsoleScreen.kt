@@ -84,6 +84,7 @@ fun BoostConsoleScreen(
     onRequestUsbPermission: (String) -> Unit,
     onUnlockUsbHardware: (String, Boolean) -> Unit,
     onTestAudioOutput: () -> Unit,
+    onToggleCompatibilityMode: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val activeAccent = when {
@@ -305,6 +306,34 @@ fun BoostConsoleScreen(
                                 Spacer(Modifier.size(6.dp))
                                 Text("Test Sound")
                             }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Clean Loudness Compatibility Mode",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Turn ON if your phone's audio stutters or distorts with Dynamics HAL",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = settings.useCompatibilityLoudnessOnly,
+                                onCheckedChange = onToggleCompatibilityMode,
+                                modifier = Modifier.testTag("compatibility_mode_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = AmberPeak,
+                                ),
+                            )
                         }
                     }
                 }
@@ -545,6 +574,8 @@ private fun UsbDeviceHardwareCard(
                 }
                 if (device.isHardwareUnlocked) {
                     StatusPill(label = "0 dB MAX", accentColor = CyanSignal)
+                } else if (device.isKernelDriverLocked) {
+                    StatusPill(label = "KERNEL AUDIO", accentColor = AmberPeak)
                 }
             }
 
@@ -557,7 +588,8 @@ private fun UsbDeviceHardwareCard(
                 ) {
                     TelemetryTile(
                         title = "CUR HARDWARE",
-                        value = fuSummary.currentGainDb?.let { "$it dB" } ?: "--",
+                        value = fuSummary.currentGainDb?.let { "$it dB" }
+                            ?: if (device.isKernelDriverLocked) "HAL Managed" else "--",
                         accent = if (device.isHardwareUnlocked) CyanSignal else AmberPeak,
                         modifier = Modifier.weight(1f),
                     )
@@ -606,7 +638,13 @@ private fun UsbDeviceHardwareCard(
                         contentDescription = null,
                     )
                     Spacer(Modifier.size(8.dp))
-                    Text(text = stringResource(R.string.usb_unlock_button))
+                    Text(
+                        text = if (device.isKernelDriverLocked) {
+                            "Unlock Max Stream + HAL Headroom"
+                        } else {
+                            stringResource(R.string.usb_unlock_button)
+                        },
+                    )
                 }
             }
         }

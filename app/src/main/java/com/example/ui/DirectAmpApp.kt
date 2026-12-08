@@ -146,6 +146,7 @@ fun DirectAmpApp(
     val activePlaybackStreams by viewModel.activePlaybackStreams.collectAsStateWithLifecycle()
 
     val latestSettings by rememberUpdatedState(settings)
+    val latestDspState by rememberUpdatedState(dspState)
     var browserUrl by remember { mutableStateOf("https://m.youtube.com") }
     var browserProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -154,7 +155,17 @@ fun DirectAmpApp(
 
     val syncWebAudio: (WebView) -> Unit = remember {
         { wv ->
-            wv.evaluateJavascript(WebAudioBoostScript.buildAttachAndSyncScript(latestSettings)) { result ->
+            val mode = latestDspState.mode
+            val applyWebGain = mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM ||
+                mode == com.example.data.DspEngineMode.STANDBY
+            val applyWebEq = mode != com.example.data.DspEngineMode.ACTIVE_DYNAMICS_HAL
+            wv.evaluateJavascript(
+                WebAudioBoostScript.buildAttachAndSyncScript(
+                    settings = latestSettings,
+                    applyGainBoost = applyWebGain,
+                    applyEqBoost = applyWebEq,
+                ),
+            ) { result ->
                 val count = result?.toIntOrNull()
                 if (count != null && count >= 0) {
                     hookedMediaCount = count
@@ -234,14 +245,15 @@ fun DirectAmpApp(
     }
 
     // Sync Gain/EQ/Limiter changes immediately into the live WebView audio graph
-    LaunchedEffect(settings, browserWebView) {
+    LaunchedEffect(settings, dspState.mode, browserWebView) {
         val wv = browserWebView ?: return@LaunchedEffect
         syncWebAudio(wv)
     }
 
-    // Periodically detect dynamically spawned <video> elements (e.g. YouTube SPA navigation)
-    LaunchedEffect(browserWebView) {
+    // Periodically detect dynamically spawned <video> elements only while Browser tab is visible
+    LaunchedEffect(browserWebView, currentRoute) {
         val wv = browserWebView ?: return@LaunchedEffect
+        if (currentRoute != ROUTE_BROWSER) return@LaunchedEffect
         while (true) {
             delay(1800L)
             syncWebAudio(wv)
@@ -374,6 +386,7 @@ fun DirectAmpApp(
                             onRequestUsbPermission = viewModel::requestUsbPermission,
                             onUnlockUsbHardware = viewModel::unlockUsbHardwareGain,
                             onTestAudioOutput = viewModel::playCalibrationTest,
+                            onToggleCompatibilityMode = viewModel::setCompatibilityLoudnessOnly,
                         )
                     }
                     composable(ROUTE_BROWSER) {

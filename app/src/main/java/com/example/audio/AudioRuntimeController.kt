@@ -31,9 +31,17 @@ class AudioRuntimeController private constructor(private val appContext: Context
 
     val settingsRepository = AudioSettingsRepository(appContext)
     val routeMonitor = AudioRouteMonitor(appContext)
-    val usbController = UsbDacController(appContext)
     val globalDsp = GlobalDspEngine(sessionId = 0)
-    val directPlayer = UsbDirectPlayer(appContext, routeMonitor)
+    val usbController: UsbDacController = UsbDacController(appContext) {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        routeMonitor.setMediaVolume(maxVol)
+        settingsRepository.setGlobalBoostEnabled(true)
+    }
+    val directPlayer = UsbDirectPlayer(appContext, routeMonitor) {
+        val mode = globalDsp.state.value.mode
+        mode == com.example.data.DspEngineMode.ACTIVE_DYNAMICS_HAL ||
+            mode == com.example.data.DspEngineMode.ACTIVE_LOUDNESS_FALLBACK
+    }
 
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -57,9 +65,18 @@ class AudioRuntimeController private constructor(private val appContext: Context
             when (intent.action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
                     val engine = externalSessionEngines.getOrPut(sessionId) { GlobalDspEngine(sessionId) }
-                    engine.applySettings(latestSettings)
+                    val needsPerSessionFallback =
+                        globalDsp.state.value.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+                    if (needsPerSessionFallback) {
+                        engine.applySettings(latestSettings)
+                    } else {
+                        engine.releaseEffects()
+                    }
                     _activeSessionCount.value = externalSessionEngines.size
-                    usbController.appendLog("Attached 0ms HAL DSP to $pkg (session #$sessionId)")
+                    usbController.appendLog(
+                        if (needsPerSessionFallback) "Attached fallback HAL DSP to $pkg (session #$sessionId)"
+                        else "Observed $pkg (session #$sessionId) — covered by session-0 DSP"
+                    )
                 }
 
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
@@ -87,8 +104,16 @@ class AudioRuntimeController private constructor(private val appContext: Context
         scope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 latestSettings = settings
-                globalDsp.applySettings(settings)
-                externalSessionEngines.values.forEach { it.applySettings(settings) }
+                val session0State = globalDsp.applySettings(settings)
+                val needsPerSessionFallback =
+                    session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+                externalSessionEngines.values.forEach { engine ->
+                    if (needsPerSessionFallback) {
+                        engine.applySettings(settings)
+                    } else {
+                        engine.releaseEffects()
+                    }
+                }
                 directPlayer.updateSettings(settings)
                 syncForegroundService(settings)
             }

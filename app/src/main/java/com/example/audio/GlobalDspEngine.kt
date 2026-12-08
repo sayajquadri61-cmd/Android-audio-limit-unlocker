@@ -45,13 +45,16 @@ class GlobalDspEngine(
 
         var dynamicsOk = false
         var dynamicsError: String? = null
+        val combinedPreampDb = (settings.preampGainDb + settings.loudnessBoostMb / 100f).coerceIn(0f, 15.0f)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (!settings.useCompatibilityLoudnessOnly && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val dp = ensureDynamicsProcessing()
                 if (dp != null) {
-                    dp.enabled = true
-                    dp.setInputGainAllChannelsTo(settings.preampGainDb)
+                    if (!dp.enabled) {
+                        dp.enabled = true
+                    }
+                    dp.setInputGainAllChannelsTo(combinedPreampDb)
 
                     val bandCount = EQ_BAND_FREQUENCIES.size
                     val eq = DynamicsProcessing.Eq(true, true, bandCount)
@@ -59,20 +62,21 @@ class GlobalDspEngine(
                         val band = DynamicsProcessing.EqBand(
                             true,
                             EQ_BAND_FREQUENCIES[i],
-                            settings.eqBandGainsDb.getOrElse(i) { 0f },
+                            settings.eqBandGainsDb.getOrElse(i) { 0f }.coerceIn(-12f, 12f),
                         )
                         eq.setBand(i, band)
                     }
                     dp.setPreEqAllChannelsTo(eq)
 
+                    val safeThreshold = settings.limiterThresholdDb.coerceIn(-6.0f, -0.8f)
                     val limiter = DynamicsProcessing.Limiter(
                         true,
                         settings.isLimiterEnabled,
                         0,
                         1.0f,
-                        60.0f,
-                        10.0f,
-                        settings.limiterThresholdDb,
+                        120.0f,
+                        30.0f,
+                        safeThreshold,
                         0.0f,
                     )
                     dp.setLimiterAllChannelsTo(limiter)
@@ -82,52 +86,61 @@ class GlobalDspEngine(
                 dynamicsError = e.message ?: e::class.java.simpleName
                 releaseDynamicsOnly()
             }
-        }
-
-        // If DynamicsProcessing works, LoudnessEnhancer adds only the dedicated loudness stage.
-        // If DynamicsProcessing is blocked by OEM on session 0, scale LoudnessEnhancer by preampGainDb too!
-        val effectiveLoudnessMb = if (dynamicsOk) {
-            settings.loudnessBoostMb
         } else {
-            (settings.loudnessBoostMb + (settings.preampGainDb * 100f).roundToInt()).coerceIn(0, 2000)
+            releaseDynamicsOnly()
         }
 
+        // Never stack LoudnessEnhancer on top of DynamicsProcessing (causes clipping & stuttering).
+        // Only engage LoudnessEnhancer when DynamicsProcessing is bypassed or blocked by OEM HAL.
         var loudnessOk = false
         var loudnessError: String? = null
-        try {
-            val le = ensureLoudnessEnhancer()
-            if (le != null) {
-                le.setTargetGain(effectiveLoudnessMb)
-                le.enabled = effectiveLoudnessMb > 0
-                loudnessOk = true
-            }
-        } catch (e: Exception) {
-            loudnessError = e.message ?: e::class.java.simpleName
+        val fallbackLoudnessMb = (settings.preampGainDb * 100f).roundToInt().coerceIn(0, 1200)
+
+        if (dynamicsOk) {
             releaseLoudnessOnly()
+        } else {
+            try {
+                val le = ensureLoudnessEnhancer()
+                if (le != null) {
+                    le.setTargetGain(fallbackLoudnessMb)
+                    val shouldEnable = fallbackLoudnessMb > 0
+                    if (le.enabled != shouldEnable) {
+                        le.enabled = shouldEnable
+                    }
+                    loudnessOk = true
+                }
+            } catch (e: Exception) {
+                loudnessError = e.message ?: e::class.java.simpleName
+                releaseLoudnessOnly()
+            }
         }
 
         val newState = when {
             dynamicsOk -> DspEngineState(
                 mode = DspEngineMode.ACTIVE_DYNAMICS_HAL,
                 sessionId = sessionId,
-                appliedPreampDb = settings.preampGainDb,
-                appliedLoudnessMb = if (loudnessOk) effectiveLoudnessMb else 0,
+                appliedPreampDb = combinedPreampDb,
+                appliedLoudnessMb = 0,
                 limiterActive = settings.isLimiterEnabled,
                 statusDetail = if (sessionId == 0) {
-                    "HAL DSP armed (+${settings.preampGainDb} dB, 0 ms lag)"
+                    "Clean Time-Domain HAL DSP (+${String.format("%.1f", combinedPreampDb)} dB, 0 ms lag)"
                 } else {
-                    "HAL DSP active on app session #$sessionId (+${settings.preampGainDb} dB)"
+                    "HAL DSP active on app session #$sessionId (+${String.format("%.1f", combinedPreampDb)} dB)"
                 },
             )
 
             loudnessOk -> DspEngineState(
                 mode = DspEngineMode.ACTIVE_LOUDNESS_FALLBACK,
                 sessionId = sessionId,
-                appliedPreampDb = settings.preampGainDb,
-                appliedLoudnessMb = effectiveLoudnessMb,
+                appliedPreampDb = fallbackLoudnessMb / 100f,
+                appliedLoudnessMb = fallbackLoudnessMb,
                 limiterActive = false,
-                statusDetail = "Loudness HAL active (+${effectiveLoudnessMb} mB)" +
-                    (dynamicsError?.let { " • Dynamics blocked ($it)" } ?: ""),
+                statusDetail = if (settings.useCompatibilityLoudnessOnly) {
+                    "Compatibility Loudness HAL active (+${fallbackLoudnessMb} mB, 0 ms lag)"
+                } else {
+                    "Loudness HAL active (+${fallbackLoudnessMb} mB)" +
+                        (dynamicsError?.let { " • Dynamics fallback ($it)" } ?: "")
+                },
             )
 
             else -> DspEngineState(
@@ -136,7 +149,7 @@ class GlobalDspEngine(
                 appliedPreampDb = 0f,
                 appliedLoudnessMb = 0,
                 limiterActive = false,
-                statusDetail = "Session $sessionId blocked by OEM HAL — enable System Capture or USB Player (${dynamicsError ?: loudnessError ?: "restricted"})",
+                statusDetail = "Session $sessionId blocked by OEM HAL — use Built-in Browser or USB Player (${dynamicsError ?: loudnessError ?: "restricted"})",
             )
         }
 
@@ -148,9 +161,9 @@ class GlobalDspEngine(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         dynamicsProcessing?.let { return it }
 
-        val buildConfig = { frameMs: Float ->
-            DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+        val buildConfig = { frameMs: Float? ->
+            val builder = DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
                 2,
                 true,
                 EQ_BAND_FREQUENCIES.size,
@@ -160,14 +173,16 @@ class GlobalDspEngine(
                 0,
                 true,
             )
-                .setPreferredFrameDuration(frameMs)
-                .build()
+            if (frameMs != null) {
+                builder.setPreferredFrameDuration(frameMs)
+            }
+            builder.build()
         }
 
         val instance = try {
-            DynamicsProcessing(0, sessionId, buildConfig(4.0f))
-        } catch (_: Exception) {
             DynamicsProcessing(0, sessionId, buildConfig(10.0f))
+        } catch (_: Exception) {
+            DynamicsProcessing(0, sessionId, buildConfig(null))
         }
         return instance.also {
             dynamicsProcessing = it
