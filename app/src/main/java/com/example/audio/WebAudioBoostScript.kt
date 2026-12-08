@@ -22,7 +22,7 @@ object WebAudioBoostScript {
         } else {
             1.0f
         }
-        val limiterThreshold = settings.limiterThresholdDb.coerceIn(-12f, -1.0f)
+        val limiterThreshold = settings.limiterThresholdDb.coerceIn(-12f, -2.0f)
         val eqJson = settings.eqBandGainsDb
             .take(EQ_BAND_FREQUENCIES.size)
             .joinToString(prefix = "[", postfix = "]") { gain ->
@@ -60,11 +60,11 @@ object WebAudioBoostScript {
                       return bq;
                     });
                     da.limiter = da.ctx.createDynamicsCompressor();
-                    da.limiter.threshold.value = -1.5;
-                    da.limiter.knee.value = 4.0;
+                    da.limiter.threshold.value = -2.5;
+                    da.limiter.knee.value = 0.5;
                     da.limiter.ratio.value = 20.0;
-                    da.limiter.attack.value = 0.001;
-                    da.limiter.release.value = 0.08;
+                    da.limiter.attack.value = 0.0005;
+                    da.limiter.release.value = 0.10;
 
                     var node = da.masterGain;
                     for (var i = 0; i < da.filters.length; i++) {

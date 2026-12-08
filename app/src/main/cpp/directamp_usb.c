@@ -25,6 +25,7 @@ typedef struct {
     int sample_rate;
     int channels;
     int subslot_bytes;
+    int frame_bytes;
     int num_urbs;
     int packets_per_urb;
 
@@ -35,9 +36,13 @@ typedef struct {
 
     uint8_t *ring;
     size_t ring_capacity;
+    size_t prefill_bytes;
     size_t ring_head;
     size_t ring_tail;
     size_t ring_used;
+    int primed;
+    uint8_t last_frame[16];
+    int has_last_frame;
 
     int sample_accum;
     int last_error;
@@ -45,7 +50,17 @@ typedef struct {
 
 static size_t ring_read(NativeIsoStream *s, uint8_t *dst, size_t max_bytes) {
     pthread_mutex_lock(&s->lock);
+    if (!s->primed) {
+        if (s->ring_used < s->prefill_bytes) {
+            pthread_mutex_unlock(&s->lock);
+            return 0;
+        }
+        s->primed = 1;
+    }
     size_t to_read = s->ring_used < max_bytes ? s->ring_used : max_bytes;
+    if (s->frame_bytes > 0) {
+        to_read = (to_read / (size_t) s->frame_bytes) * (size_t) s->frame_bytes;
+    }
     if (to_read > 0) {
         size_t first = s->ring_capacity - s->ring_tail;
         if (first > to_read) first = to_read;
@@ -55,21 +70,40 @@ static size_t ring_read(NativeIsoStream *s, uint8_t *dst, size_t max_bytes) {
         }
         s->ring_tail = (s->ring_tail + to_read) % s->ring_capacity;
         s->ring_used -= to_read;
+        if (s->frame_bytes > 0 && s->frame_bytes <= (int) sizeof(s->last_frame) &&
+            to_read >= (size_t) s->frame_bytes) {
+            memcpy(s->last_frame, dst + to_read - (size_t) s->frame_bytes, (size_t) s->frame_bytes);
+            s->has_last_frame = 1;
+        }
         pthread_cond_signal(&s->space_cond);
+    }
+    if (to_read < max_bytes && s->ring_used == 0) {
+        /* Re-arm prefill on underrun so the ring recovers jitter cushion instead of
+         * buzzing with repeated 1ms partial-packet zero gaps. */
+        s->primed = 0;
     }
     pthread_mutex_unlock(&s->lock);
     return to_read;
 }
 
 static size_t ring_write_blocking(NativeIsoStream *s, const uint8_t *data, size_t out_bytes) {
+    size_t fb = s->frame_bytes > 0 ? (size_t) s->frame_bytes : 4;
+    size_t aligned_out = (out_bytes / fb) * fb;
+    if (aligned_out == 0) return 0;
+
     size_t offset = 0;
     size_t min_wake = s->ring_capacity / 8;
     if (min_wake > 4096) min_wake = 4096;
     if (min_wake < 512) min_wake = 512;
+    min_wake = ((min_wake + fb - 1) / fb) * fb;
+    if (min_wake > s->ring_capacity / 2) {
+        min_wake = (s->ring_capacity / 2 / fb) * fb;
+    }
+    if (min_wake < fb) min_wake = fb;
 
-    while (offset < out_bytes && s->running) {
+    while (offset < aligned_out && s->running) {
         pthread_mutex_lock(&s->lock);
-        while (s->running && (s->ring_capacity - s->ring_used) < min_wake) {
+        while (s->running && ((s->ring_capacity - s->ring_used) / fb) * fb < min_wake) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 12000000L;
@@ -83,9 +117,10 @@ static size_t ring_write_blocking(NativeIsoStream *s, const uint8_t *data, size_
             pthread_mutex_unlock(&s->lock);
             break;
         }
-        size_t free_space = s->ring_capacity - s->ring_used;
-        size_t chunk = out_bytes - offset;
+        size_t free_space = ((s->ring_capacity - s->ring_used) / fb) * fb;
+        size_t chunk = aligned_out - offset;
         if (chunk > free_space) chunk = free_space;
+        chunk = (chunk / fb) * fb;
         if (chunk > 0) {
             size_t first = s->ring_capacity - s->ring_head;
             if (first > chunk) first = chunk;
@@ -322,18 +357,26 @@ Java_com_example_audio_NativeUsbAudioBridge_nativeStartIsoStream(
     NativeIsoStream *s = (NativeIsoStream *) calloc(1, sizeof(NativeIsoStream));
     if (!s) return 0L;
 
-    size_t bytes_per_sec = (size_t) sample_rate * (size_t) channels * (size_t) subslot_bytes;
+    size_t frame_bytes = (size_t) channels * (size_t) subslot_bytes;
+    size_t bytes_per_sec = (size_t) sample_rate * frame_bytes;
     size_t target_ring = low_latency
-        ? (bytes_per_sec / 25) /* ~40 ms low-latency ring */
-        : (64 * 1024);
-    if (target_ring < 12 * 1024) target_ring = 12 * 1024;
-    if (target_ring > 64 * 1024) target_ring = 64 * 1024;
+        ? (bytes_per_sec / 11) /* ~90 ms jitter-safe ring absorbing 20ms Android capture bursts */
+        : (bytes_per_sec / 6);
+    if (target_ring < 24 * 1024) target_ring = 24 * 1024;
+    if (target_ring > 96 * 1024) target_ring = 96 * 1024;
+    target_ring = (target_ring / frame_bytes) * frame_bytes;
+    if (target_ring < frame_bytes * 64) target_ring = frame_bytes * 64;
 
     s->ring = (uint8_t *) calloc(1, target_ring);
     if (!s->ring) {
         free(s);
         return 0L;
     }
+
+    size_t prefill = low_latency ? (bytes_per_sec / 33) : (target_ring / 3); /* ~30 ms prefill */
+    if (prefill > target_ring / 2) prefill = target_ring / 2;
+    prefill = (prefill / frame_bytes) * frame_bytes;
+    if (prefill < frame_bytes * 16) prefill = frame_bytes * 16;
 
     s->fd = fd;
     s->ep_address = ep_address;
@@ -342,9 +385,13 @@ Java_com_example_audio_NativeUsbAudioBridge_nativeStartIsoStream(
     s->sample_rate = sample_rate;
     s->channels = channels;
     s->subslot_bytes = subslot_bytes;
+    s->frame_bytes = (int) frame_bytes;
     s->num_urbs = low_latency ? 4 : 6;
-    s->packets_per_urb = low_latency ? 4 : 6;
+    s->packets_per_urb = low_latency ? 5 : 6;
     s->ring_capacity = target_ring;
+    s->prefill_bytes = prefill;
+    s->primed = 0;
+    s->has_last_frame = 0;
     s->running = 1;
 
     pthread_mutex_init(&s->lock, NULL);

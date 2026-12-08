@@ -2,17 +2,17 @@ package com.example.audio
 
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.tanh
 
 /**
  * Stateful, allocation-minimized Hi-Res audio converter:
  * - Converts normal 16-bit 44.1/48 kHz system PCM into 24-bit / 96 kHz (or 24/48, 16/48).
  * - Uses 4-tap Catmull-Rom Cubic Hermite interpolation with persistent 3-frame overlap
  *   history across chunks so there are zero chunk-boundary clicks or phase jumps.
- * - Applies 32-bit float preamp gain, C1-continuous soft-knee anti-clipping limiter,
- *   and TPDF dither before 24-bit packed (Int24 LE) or 16-bit PCM quantization.
+ * - Uses an envelope-following smooth gain-reduction limiter (zero harsh waveshaping
+ *   on already-loud YouTube/Spotify masters) plus TPDF dither into 24-bit packed PCM.
  */
 class HiResAudioConverter {
 
@@ -22,6 +22,16 @@ class HiResAudioConverter {
     private var workR = FloatArray(4096)
     private var phase = 0.0
     private var ditherState = 0x13579BDF
+
+    // 1.5 ms lookahead limiter state (zero flat-top clipping on rising transients)
+    private var lookaheadLen = 0
+    private var delayL = FloatArray(0)
+    private var delayR = FloatArray(0)
+    private var delayPeak = FloatArray(0)
+    private var delayIdx = 0
+    private var windowMax = 0f
+    private var windowHold = 0
+    private var gainEnv = 1.0f
 
     data class ConvertResult(
         val outBytes: ByteArray,
@@ -36,6 +46,27 @@ class HiResAudioConverter {
         historyL.fill(0f)
         historyR.fill(0f)
         phase = 0.0
+        delayL.fill(0f)
+        delayR.fill(0f)
+        delayPeak.fill(0f)
+        delayIdx = 0
+        windowMax = 0f
+        windowHold = 0
+        gainEnv = 1.0f
+    }
+
+    private fun ensureLookahead(dstRateHz: Int) {
+        val targetLen = (dstRateHz * 15 / 10000).coerceIn(24, 256)
+        if (targetLen != lookaheadLen) {
+            lookaheadLen = targetLen
+            delayL = FloatArray(targetLen)
+            delayR = FloatArray(targetLen)
+            delayPeak = FloatArray(targetLen)
+            delayIdx = 0
+            windowMax = 0f
+            windowHold = 0
+            gainEnv = 1.0f
+        }
     }
 
     fun convertPcm16Stereo(
@@ -82,10 +113,12 @@ class HiResAudioConverter {
             workR[3 + f] = sR / 32768f
         }
 
+        ensureLookahead(dstRateHz)
+
         val linearGain = 10.0.pow(gainDb / 20.0).toFloat()
-        val ceiling = 10.0.pow(limiterThresholdDb / 20.0).toFloat().coerceIn(0.35f, 0.99f)
-        val knee = ceiling * 0.7f
-        val headroom = (ceiling - knee).coerceAtLeast(0.05f)
+        val ceiling = 10.0.pow(limiterThresholdDb / 20.0).toFloat().coerceIn(0.35f, 0.96f)
+        val attackCoeff = exp(-5.0 / lookaheadLen.coerceAtLeast(1)).toFloat()
+        val releaseCoeff = exp(-1.0 / (dstRateHz * 0.110)).toFloat()
 
         val bytesPerFrame = if (dstBitDepth == 24) 6 else 4
         val step = srcRateHz.toDouble() / dstRateHz.toDouble()
@@ -100,12 +133,17 @@ class HiResAudioConverter {
         var outPos = 0
 
         if (srcRateHz == dstRateHz) {
-            // Bit-clean path when sample rate matches (e.g. 48 kHz -> 24-bit / 48 kHz)
             for (f in 0 until srcFrames) {
                 val rawL = workL[3 + f] * linearGain
                 val rawR = workR[3 + f] * linearGain
-                val outL = if (limiterEnabled) softLimit(rawL, knee, headroom) else rawL.coerceIn(-0.9999f, 0.9999f)
-                val outR = if (limiterEnabled) softLimit(rawR, knee, headroom) else rawR.coerceIn(-0.9999f, 0.9999f)
+                val (outL, outR) = applyLookaheadLimiter(
+                    rawL = rawL,
+                    rawR = rawR,
+                    limiterEnabled = limiterEnabled,
+                    ceiling = ceiling,
+                    attackCoeff = attackCoeff,
+                    releaseCoeff = releaseCoeff,
+                )
                 peakL = maxOf(peakL, abs(outL))
                 peakR = maxOf(peakR, abs(outR))
                 outPos = writeStereoSample(outScratch, outPos, outL, outR, dstBitDepth)
@@ -123,8 +161,14 @@ class HiResAudioConverter {
 
                 val rawL = interpL * linearGain
                 val rawR = interpR * linearGain
-                val outL = if (limiterEnabled) softLimit(rawL, knee, headroom) else rawL.coerceIn(-0.9999f, 0.9999f)
-                val outR = if (limiterEnabled) softLimit(rawR, knee, headroom) else rawR.coerceIn(-0.9999f, 0.9999f)
+                val (outL, outR) = applyLookaheadLimiter(
+                    rawL = rawL,
+                    rawR = rawR,
+                    limiterEnabled = limiterEnabled,
+                    ceiling = ceiling,
+                    attackCoeff = attackCoeff,
+                    releaseCoeff = releaseCoeff,
+                )
 
                 peakL = maxOf(peakL, abs(outL))
                 peakR = maxOf(peakR, abs(outR))
@@ -151,6 +195,67 @@ class HiResAudioConverter {
         )
     }
 
+    private fun applyLookaheadLimiter(
+        rawL: Float,
+        rawR: Float,
+        limiterEnabled: Boolean,
+        ceiling: Float,
+        attackCoeff: Float,
+        releaseCoeff: Float,
+    ): Pair<Float, Float> {
+        val len = lookaheadLen
+        val dL = delayL[delayIdx]
+        val dR = delayR[delayIdx]
+        val inPeak = maxOf(abs(rawL), abs(rawR))
+
+        delayL[delayIdx] = rawL
+        delayR[delayIdx] = rawR
+        delayPeak[delayIdx] = inPeak
+        delayIdx = (delayIdx + 1) % len
+
+        if (inPeak >= windowMax) {
+            windowMax = inPeak
+            windowHold = len
+        } else {
+            windowHold--
+            if (windowHold <= 0) {
+                var maxV = 0f
+                var maxIdx = 0
+                for (i in 0 until len) {
+                    val v = delayPeak[i]
+                    if (v >= maxV) {
+                        maxV = v
+                        maxIdx = i
+                    }
+                }
+                windowMax = maxV
+                val dist = (maxIdx - delayIdx + len) % len
+                windowHold = if (dist == 0) len else dist
+            }
+        }
+
+        if (!limiterEnabled) {
+            gainEnv = 1.0f
+            return dL.coerceIn(-0.9999f, 0.9999f) to dR.coerceIn(-0.9999f, 0.9999f)
+        }
+
+        val targetGain = if (windowMax > ceiling) ceiling / windowMax else 1.0f
+        gainEnv = if (targetGain < gainEnv) {
+            targetGain + attackCoeff * (gainEnv - targetGain)
+        } else {
+            targetGain + releaseCoeff * (gainEnv - targetGain)
+        }
+
+        val dPeak = maxOf(abs(dL), abs(dR))
+        if (dPeak * gainEnv > ceiling && dPeak > 0f) {
+            gainEnv = ceiling / dPeak
+        }
+
+        val outL = (dL * gainEnv).coerceIn(-0.999f, 0.999f)
+        val outR = (dR * gainEnv).coerceIn(-0.999f, 0.999f)
+        return outL to outR
+    }
+
     private fun cubicCatmullRom(y0: Float, y1: Float, y2: Float, y3: Float, t: Float): Float {
         val t2 = t * t
         val t3 = t2 * t
@@ -160,14 +265,6 @@ class HiResAudioConverter {
                 (2f * y0 - 5f * y1 + 4f * y2 - y3) * t2 +
                 (-y0 + 3f * y1 - 3f * y2 + y3) * t3
             )
-    }
-
-    private fun softLimit(sample: Float, knee: Float, headroom: Float): Float {
-        val mag = abs(sample)
-        if (mag <= knee) return sample
-        val over = mag - knee
-        val limited = knee + headroom * tanh((over / headroom).toDouble()).toFloat()
-        return if (sample >= 0f) limited else -limited
     }
 
     private fun nextRandomUnit(): Float {
@@ -185,7 +282,6 @@ class HiResAudioConverter {
         if (bitDepth == 24) {
             val l24 = ((left * 8388607f) + tpdfDither(1.0f)).roundToInt().coerceIn(-8388608, 8388607)
             val r24 = ((right * 8388607f) + tpdfDither(1.0f)).roundToInt().coerceIn(-8388608, 8388607)
-            // Packed 24-bit signed little-endian (matching Android ENCODING_PCM_24BIT_PACKED & USB Audio)
             buf[offset] = (l24 and 0xFF).toByte()
             buf[offset + 1] = ((l24 shr 8) and 0xFF).toByte()
             buf[offset + 2] = ((l24 shr 16) and 0xFF).toByte()

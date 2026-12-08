@@ -55,6 +55,8 @@ class AudioRuntimeController private constructor(private val appContext: Context
     private val _activePlaybackStreams = MutableStateFlow(0)
     val activePlaybackStreams: StateFlow<Int> = _activePlaybackStreams.asStateFlow()
 
+    private val dspLock = Any()
+
     @Volatile
     private var latestSettings = AudioSettings()
 
@@ -101,23 +103,28 @@ class AudioRuntimeController private constructor(private val appContext: Context
         }
     }
 
+    private fun isSession0Suppressed(): Boolean =
+        isDirectPlayerActive || isBrowserForeground || isSystemCastActive
+
     private fun reapplySession0Dsp() {
-        val suppressSession0 = isDirectPlayerActive || isBrowserForeground || isSystemCastActive
-        val effectiveSettings = if (suppressSession0) {
-            latestSettings.copy(isGlobalBoostEnabled = false)
-        } else {
-            latestSettings
-        }
-        val session0State = globalDsp.applySettings(effectiveSettings)
-        val attachPerApp = !suppressSession0 && (
-            latestSettings.forcePerAppSessionHook ||
-                session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
-            )
-        externalSessionEngines.values.forEach { engine ->
-            if (attachPerApp) {
-                engine.applySettings(latestSettings)
+        synchronized(dspLock) {
+            val suppressSession0 = isSession0Suppressed()
+            val effectiveSettings = if (suppressSession0) {
+                latestSettings.copy(isGlobalBoostEnabled = false)
             } else {
-                engine.releaseEffects()
+                latestSettings
+            }
+            val session0State = globalDsp.applySettings(effectiveSettings)
+            val attachPerApp = !suppressSession0 && (
+                latestSettings.forcePerAppSessionHook ||
+                    session0State.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+                )
+            externalSessionEngines.values.forEach { engine ->
+                if (attachPerApp) {
+                    engine.applySettings(latestSettings)
+                } else {
+                    engine.releaseEffects()
+                }
             }
         }
     }
@@ -130,25 +137,31 @@ class AudioRuntimeController private constructor(private val appContext: Context
 
             when (intent.action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    val engine = externalSessionEngines.getOrPut(sessionId) { GlobalDspEngine(sessionId) }
-                    val attachPerApp = latestSettings.forcePerAppSessionHook ||
-                        globalDsp.state.value.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
-                    if (attachPerApp) {
-                        engine.applySettings(latestSettings)
-                    } else {
-                        engine.releaseEffects()
+                    synchronized(dspLock) {
+                        val engine = externalSessionEngines.getOrPut(sessionId) { GlobalDspEngine(sessionId) }
+                        val attachPerApp = !isSession0Suppressed() && (
+                            latestSettings.forcePerAppSessionHook ||
+                                globalDsp.state.value.mode == com.example.data.DspEngineMode.RESTRICTED_BY_OEM
+                            )
+                        if (attachPerApp) {
+                            engine.applySettings(latestSettings)
+                        } else {
+                            engine.releaseEffects()
+                        }
+                        _activeSessionCount.value = externalSessionEngines.size
+                        usbController.appendLog(
+                            if (attachPerApp) "Hooked Direct AUX HAL DSP on $pkg (session #$sessionId)"
+                            else "Observed $pkg (session #$sessionId)"
+                        )
                     }
-                    _activeSessionCount.value = externalSessionEngines.size
-                    usbController.appendLog(
-                        if (attachPerApp) "Hooked Direct AUX HAL DSP on $pkg (session #$sessionId)"
-                        else "Observed $pkg (session #$sessionId)"
-                    )
                 }
 
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    externalSessionEngines.remove(sessionId)?.releaseEffects()
-                    _activeSessionCount.value = externalSessionEngines.size
-                    usbController.appendLog("Detached HAL DSP from $pkg (session #$sessionId)")
+                    synchronized(dspLock) {
+                        externalSessionEngines.remove(sessionId)?.releaseEffects()
+                        _activeSessionCount.value = externalSessionEngines.size
+                        usbController.appendLog("Detached HAL DSP from $pkg (session #$sessionId)")
+                    }
                 }
             }
         }

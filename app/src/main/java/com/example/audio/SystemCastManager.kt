@@ -218,13 +218,15 @@ class SystemCastManager(
                     if (read < 0) break
                     continue
                 }
+                val alignedRead = read and 3.inv()
+                if (alignedRead <= 0) continue
 
                 val liveSettings = latestSettings
                 val gainDb = if (liveSettings.isGlobalBoostEnabled) liveSettings.preampGainDb else 0f
 
                 val converted = converter.convertPcm16Stereo(
                     srcPcm16 = readBuf,
-                    srcByteLength = read,
+                    srcByteLength = alignedRead,
                     srcRateHz = inRate,
                     dstRateHz = outRate,
                     dstBitDepth = outBits,
@@ -241,7 +243,12 @@ class SystemCastManager(
                         } else {
                             NativeUsbAudioBridge.writeIsoPcm16(iso.streamPtr, converted.outBytes, converted.byteLength)
                         }
-                        if (rc < 0) break
+                        if (rc < 0) {
+                            _state.update {
+                                it.copy(errorMessage = "USB Direct stream stopped (code $rc)")
+                            }
+                            break
+                        }
                     } else {
                         fallbackTrack?.write(converted.outBytes, 0, converted.byteLength, AudioTrack.WRITE_BLOCKING)
                     }
@@ -348,7 +355,8 @@ class SystemCastManager(
             val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, encoding)
             if (minBuf <= 0) continue
             val bytesPerFrame = if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) 6 else 4
-            val targetBuf = maxOf(minBuf, (rate / 50) * bytesPerFrame)
+            // Keep >= 45ms / 2x HAL period headroom so 20ms AudioPlaybackCapture bursts never underrun
+            val targetBuf = maxOf(minBuf * 2, (rate / 22) * bytesPerFrame)
 
             val attrBuilder = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -368,7 +376,7 @@ class SystemCastManager(
                 .setAudioFormat(fmt)
                 .setBufferSizeInBytes(targetBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rate <= 48000) {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
 

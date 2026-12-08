@@ -460,8 +460,9 @@ class UsbDacController(
             // Pick best 24-bit/stereo AudioStreaming profile whose maxPacketSize fits desiredSampleRateHz
             fun computePacketsPerSec(p: UsbAudioStreamProfile, rate: Int): Int {
                 if (!parsed.isUac2 || p.interval >= 4) return 1000
+                val maxDeviceRate = parsed.supportedSampleRates.maxOrNull() ?: rate
                 val bytesPerMs = (rate * p.channels * p.subslotBytes) / 1000
-                return if (p.maxPacketSize >= bytesPerMs) {
+                return if (p.maxPacketSize <= 1023 && maxDeviceRate <= 96000 && p.maxPacketSize >= bytesPerMs) {
                     1000
                 } else {
                     8000 / (1 shl (p.interval - 1).coerceIn(0, 3))
