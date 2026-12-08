@@ -2,10 +2,11 @@
     <string name="app_name">DirectAmp</string>
     <string name="app_tagline">USB DAC Unlocker &amp; Zero-Lag Audio Engine</string>
 
-    <string name="nav_boost">Global Boost</string>
-    <string name="nav_player">USB Player</string>
-    <string name="nav_eq">EQ &amp; Limiter</string>
-    <string name="nav_diagnostics">Inspector</string>
+    <string name="nav_boost">Boost</string>
+    <string name="nav_browser">Browser</string>
+    <string name="nav_player">Player</string>
+    <string name="nav_eq">EQ</string>
+    <string name="nav_diagnostics">USB</string>
 
     <string name="service_channel_name">DirectAmp Audio Engine</string>
     <string name="service_channel_desc">Keeps global zero-latency DSP boost and USB DAC playback active</string>

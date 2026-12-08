@@ -13,8 +13,8 @@ data class ParsedUacDescriptors(
 
 /**
  * Pure Kotlin parser for USB Audio Class (UAC1 & UAC2) configuration descriptors.
- * Inspects AudioControl Feature Units (hardware volume/mute registers) and
- * AudioStreaming Format Type descriptors (sample rates & bit depths).
+ * Traces AudioControl Output Terminals -> Feature Units to identify Playback Volume
+ * registers (vs Microphone / Sidetone) and records per-channel volume controls.
  */
 object UacDescriptorParser {
 
@@ -26,8 +26,29 @@ object UacDescriptorParser {
     private const val SUBCLASS_AUDIO_STREAMING = 0x02
 
     private const val AC_HEADER = 0x01
+    private const val AC_INPUT_TERMINAL = 0x02
+    private const val AC_OUTPUT_TERMINAL = 0x03
+    private const val AC_MIXER_UNIT = 0x04
+    private const val AC_SELECTOR_UNIT = 0x05
     private const val AC_FEATURE_UNIT = 0x06
+
     private const val AS_FORMAT_TYPE = 0x02
+
+    private data class OutputTerminalNode(
+        val terminalId: Int,
+        val terminalType: Int,
+        val sourceId: Int,
+    )
+
+    private data class RawFeatureUnitNode(
+        val unitId: Int,
+        val sourceId: Int,
+        val acInterfaceNumber: Int,
+        val supportsMute: Boolean,
+        val supportsVolume: Boolean,
+        val volumeChannels: List<Int>,
+        val channelCount: Int,
+    )
 
     fun parse(rawDescriptors: ByteArray?): ParsedUacDescriptors {
         if (rawDescriptors == null || rawDescriptors.isEmpty()) {
@@ -46,7 +67,9 @@ object UacDescriptorParser {
         var isUac2 = false
         var uacVersion = "UAC1"
 
-        val featureUnits = mutableListOf<UsbFeatureUnitInfo>()
+        val outputTerminals = mutableListOf<OutputTerminalNode>()
+        val sourceGraph = mutableMapOf<Int, List<Int>>() // unitId -> list of bSourceIDs
+        val rawFeatureUnits = mutableListOf<RawFeatureUnitNode>()
         val sampleRates = linkedSetOf<Int>()
         var maxBitDepth = 16
 
@@ -75,20 +98,67 @@ object UacDescriptorParser {
                             }
                         }
 
+                        AC_OUTPUT_TERMINAL -> {
+                            if (!isUac2 && length >= 9) {
+                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val termType = read16BitLe(rawDescriptors, offset + 4)
+                                val srcId = rawDescriptors[offset + 7].toInt() and 0xFF
+                                outputTerminals.add(OutputTerminalNode(id, termType, srcId))
+                                sourceGraph[id] = listOf(srcId)
+                            } else if (isUac2 && length >= 12) {
+                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val termType = read16BitLe(rawDescriptors, offset + 4)
+                                val srcId = rawDescriptors[offset + 7].toInt() and 0xFF
+                                outputTerminals.add(OutputTerminalNode(id, termType, srcId))
+                                sourceGraph[id] = listOf(srcId)
+                            }
+                        }
+
+                        AC_MIXER_UNIT -> {
+                            if (length >= 6) {
+                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val nrInPins = rawDescriptors[offset + 4].toInt() and 0xFF
+                                val pins = mutableListOf<Int>()
+                                for (p in 0 until nrInPins) {
+                                    if (offset + 5 + p < offset + length) {
+                                        pins.add(rawDescriptors[offset + 5 + p].toInt() and 0xFF)
+                                    }
+                                }
+                                sourceGraph[id] = pins
+                            }
+                        }
+
+                        AC_SELECTOR_UNIT -> {
+                            if (length >= 6) {
+                                val id = rawDescriptors[offset + 3].toInt() and 0xFF
+                                val nrInPins = rawDescriptors[offset + 4].toInt() and 0xFF
+                                val pins = mutableListOf<Int>()
+                                for (p in 0 until nrInPins) {
+                                    if (offset + 5 + p < offset + length) {
+                                        pins.add(rawDescriptors[offset + 5 + p].toInt() and 0xFF)
+                                    }
+                                }
+                                sourceGraph[id] = pins
+                            }
+                        }
+
                         AC_FEATURE_UNIT -> {
-                            parseFeatureUnit(
+                            parseRawFeatureUnit(
                                 data = rawDescriptors,
                                 offset = offset,
                                 length = length,
                                 isUac2 = isUac2,
                                 acInterfaceNumber = currentInterfaceNumber,
-                            )?.let { featureUnits.add(it) }
+                            )?.let { fu ->
+                                rawFeatureUnits.add(fu)
+                                sourceGraph[fu.unitId] = listOf(fu.sourceId)
+                            }
                         }
                     }
                 } else if (currentInterfaceSubClass == SUBCLASS_AUDIO_STREAMING && subType == AS_FORMAT_TYPE) {
                     if (!isUac2 && length >= 8) {
                         val formatType = rawDescriptors[offset + 3].toInt() and 0xFF
-                        if (formatType == 0x01) { // PCM
+                        if (formatType == 0x01) {
                             val bitResolution = rawDescriptors[offset + 6].toInt() and 0xFF
                             if (bitResolution in 8..32) {
                                 maxBitDepth = maxOf(maxBitDepth, bitResolution)
@@ -124,6 +194,27 @@ object UacDescriptorParser {
             offset += length
         }
 
+        // Walk backward from Playback Output Terminals (Speakers / Headphones / Headset: 0x0301..0x03FF or 0x0402)
+        val playbackUnitIds = collectPlaybackUnitIds(outputTerminals, sourceGraph)
+
+        val featureUnits = rawFeatureUnits
+            .map { fu ->
+                UsbFeatureUnitInfo(
+                    unitId = fu.unitId,
+                    acInterfaceNumber = fu.acInterfaceNumber,
+                    supportsVolumeControl = fu.supportsVolume,
+                    supportsMuteControl = fu.supportsMute,
+                    channelCount = fu.channelCount,
+                    volumeChannels = fu.volumeChannels,
+                    isPlaybackPath = fu.unitId in playbackUnitIds,
+                    currentGainDb = null,
+                    minGainDb = null,
+                    maxGainDb = null,
+                    stepDb = null,
+                )
+            }
+            .sortedByDescending { it.isPlaybackPath }
+
         return ParsedUacDescriptors(
             uacVersion = uacVersion,
             isUac2 = isUac2,
@@ -133,55 +224,83 @@ object UacDescriptorParser {
         )
     }
 
-    private fun parseFeatureUnit(
+    private fun collectPlaybackUnitIds(
+        outputTerminals: List<OutputTerminalNode>,
+        sourceGraph: Map<Int, List<Int>>,
+    ): Set<Int> {
+        val playbackTerms = outputTerminals.filter {
+            it.terminalType in 0x0300..0x03FF || it.terminalType == 0x0402
+        }
+        val visited = mutableSetOf<Int>()
+        val stack = ArrayDeque<Int>()
+        playbackTerms.forEach { stack.add(it.sourceId) }
+        while (stack.isNotEmpty()) {
+            val id = stack.removeFirst()
+            if (visited.add(id)) {
+                sourceGraph[id]?.forEach { src -> stack.add(src) }
+            }
+        }
+        return visited
+    }
+
+    private fun parseRawFeatureUnit(
         data: ByteArray,
         offset: Int,
         length: Int,
         isUac2: Boolean,
         acInterfaceNumber: Int,
-    ): UsbFeatureUnitInfo? {
+    ): RawFeatureUnitNode? {
         if (length < 7) return null
         val unitId = data[offset + 3].toInt() and 0xFF
+        val sourceId = data[offset + 4].toInt() and 0xFF
         var supportsMute = false
-        var supportsVolume = false
+        val volumeChannels = mutableListOf<Int>()
         var channelCount = 0
 
         if (!isUac2) {
             val controlSize = (data[offset + 5].toInt() and 0xFF).coerceAtLeast(1)
             val controlsStart = offset + 6
             val controlsEnd = (offset + length - 1).coerceAtLeast(controlsStart)
-            channelCount = ((controlsEnd - controlsStart) / controlSize - 1).coerceAtLeast(0)
+            var ch = 0
             var idx = controlsStart
             while (idx < controlsEnd) {
                 val bits = data[idx].toInt() and 0xFF
                 if ((bits and 0x01) != 0) supportsMute = true
-                if ((bits and 0x02) != 0) supportsVolume = true
+                if ((bits and 0x02) != 0) volumeChannels.add(ch)
+                ch++
                 idx += controlSize
             }
+            channelCount = (ch - 1).coerceAtLeast(0)
         } else {
             val controlsStart = offset + 5
             val controlsEnd = (offset + length - 1).coerceAtLeast(controlsStart)
-            channelCount = ((controlsEnd - controlsStart) / 4 - 1).coerceAtLeast(0)
+            var ch = 0
             var idx = controlsStart
             while (idx + 3 < controlsEnd) {
                 val bits = data[idx].toInt() and 0xFF
                 if ((bits and 0x03) != 0) supportsMute = true
-                if ((bits and 0x0C) != 0) supportsVolume = true
+                if ((bits and 0x0C) != 0) volumeChannels.add(ch)
+                ch++
                 idx += 4
             }
+            channelCount = (ch - 1).coerceAtLeast(0)
         }
 
-        return UsbFeatureUnitInfo(
+        return RawFeatureUnitNode(
             unitId = unitId,
+            sourceId = sourceId,
             acInterfaceNumber = acInterfaceNumber,
-            supportsVolumeControl = supportsVolume,
-            supportsMuteControl = supportsMute,
+            supportsMute = supportsMute,
+            supportsVolume = volumeChannels.isNotEmpty(),
+            volumeChannels = volumeChannels,
             channelCount = channelCount,
-            currentGainDb = null,
-            minGainDb = null,
-            maxGainDb = null,
-            stepDb = null,
         )
+    }
+
+    private fun read16BitLe(data: ByteArray, pos: Int): Int {
+        val b0 = data[pos].toInt() and 0xFF
+        val b1 = data[pos + 1].toInt() and 0xFF
+        return b0 or (b1 shl 8)
     }
 
     private fun read24BitLe(data: ByteArray, pos: Int): Int {
@@ -191,9 +310,6 @@ object UacDescriptorParser {
         return b0 or (b1 shl 8) or (b2 shl 16)
     }
 
-    /**
-     * Converts UAC 16-bit signed Q8.8 (1/256 dB) register to dB float.
-     */
     fun rawUacGainToDb(lo: Byte, hi: Byte): Float {
         val rawShort = (((hi.toInt() and 0xFF) shl 8) or (lo.toInt() and 0xFF)).toShort()
         val db = rawShort / 256.0f

@@ -214,6 +214,117 @@ class UsbDirectPlayer(
         }
     }
 
+    /**
+     * Synthesizes a clean 3.5s warm stereo A4-major reference tone directly through
+     * the Low-Latency / Bit-Perfect USB AudioTrack so users can test USB DAC output immediately.
+     */
+    fun playCalibrationTest() {
+        pauseRequested = false
+        seekTargetMs = -1L
+        playbackJob?.cancel()
+        cleanupTrack()
+
+        val sampleRate = 48000
+        val durationMs = 3500L
+        _state.update {
+            it.copy(
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = durationMs,
+                statusMessage = "Playing USB DAC reference check...",
+            )
+        }
+
+        playbackJob = scope.launch {
+            try {
+                val track = buildAudioTrack(sampleRate, 2)
+                activeTrack = track
+                track.play()
+
+                val chunkFrames = 480 // 10ms @ 48kHz
+                val pcm = ByteArray(chunkFrames * 4)
+                val totalFrames = (sampleRate * durationMs / 1000L).toInt()
+                var frameCursor = 0
+                val isLittleEndian = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN
+
+                while (coroutineContextIsActive() && frameCursor < totalFrames) {
+                    val framesThisChunk = minOf(chunkFrames, totalFrames - frameCursor)
+                    for (f in 0 until framesThisChunk) {
+                        val t = (frameCursor + f).toDouble() / sampleRate
+                        val env = when {
+                            frameCursor + f < 2400 -> (frameCursor + f) / 2400.0
+                            totalFrames - (frameCursor + f) < 4800 -> (totalFrames - (frameCursor + f)) / 4800.0
+                            else -> 1.0
+                        }
+                        val wave = (
+                            kotlin.math.sin(2.0 * Math.PI * 220.0 * t) * 0.45 +
+                                kotlin.math.sin(2.0 * Math.PI * 330.0 * t) * 0.30 +
+                                kotlin.math.sin(2.0 * Math.PI * 440.0 * t) * 0.25
+                            ) * 0.22 * env
+
+                        val sample = (wave * 32767.0).roundToInt().coerceIn(-32768, 32767)
+                        val idx = f * 4
+                        if (isLittleEndian) {
+                            pcm[idx] = (sample and 0xFF).toByte()
+                            pcm[idx + 1] = ((sample shr 8) and 0xFF).toByte()
+                            pcm[idx + 2] = (sample and 0xFF).toByte()
+                            pcm[idx + 3] = ((sample shr 8) and 0xFF).toByte()
+                        } else {
+                            pcm[idx] = ((sample shr 8) and 0xFF).toByte()
+                            pcm[idx + 1] = (sample and 0xFF).toByte()
+                            pcm[idx + 2] = ((sample shr 8) and 0xFF).toByte()
+                            pcm[idx + 3] = (sample and 0xFF).toByte()
+                        }
+                    }
+
+                    val byteLen = framesThisChunk * 4
+                    val (peakL, peakR) = if (!_state.value.isBitPerfectActive && latestSettings.isGlobalBoostEnabled) {
+                        PcmBoostProcessor.processAndBoostPcm16(
+                            pcm = pcm,
+                            length = byteLen,
+                            gainDb = latestSettings.preampGainDb,
+                            limiterEnabled = latestSettings.isLimiterEnabled,
+                            limiterThresholdDb = latestSettings.limiterThresholdDb,
+                        )
+                    } else {
+                        computeStereoPeaks(pcm, 2)
+                    }
+
+                    track.write(pcm, 0, byteLen, AudioTrack.WRITE_BLOCKING)
+                    frameCursor += framesThisChunk
+                    _state.update {
+                        it.copy(
+                            positionMs = (frameCursor * 1000L) / sampleRate,
+                            peakLeft = peakL,
+                            peakRight = peakR,
+                        )
+                    }
+                }
+
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        positionMs = 0L,
+                        peakLeft = 0f,
+                        peakRight = 0f,
+                        statusMessage = "Calibration check complete",
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        peakLeft = 0f,
+                        peakRight = 0f,
+                        statusMessage = "Test tone error: ${e.message}",
+                    )
+                }
+            } finally {
+                cleanupTrack()
+            }
+        }
+    }
+
     private suspend fun streamTrackToAudioTrack(track: AudioTrackItem, trackIndex: Int) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null

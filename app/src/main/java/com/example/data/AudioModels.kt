@@ -115,6 +115,8 @@ data class UsbFeatureUnitInfo(
     val supportsVolumeControl: Boolean,
     val supportsMuteControl: Boolean,
     val channelCount: Int,
+    val volumeChannels: List<Int> = emptyList(),
+    val isPlaybackPath: Boolean = false,
     val currentGainDb: Float?,
     val minGainDb: Float?,
     val maxGainDb: Float?,

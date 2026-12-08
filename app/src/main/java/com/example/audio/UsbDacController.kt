@@ -116,22 +116,28 @@ class UsbDacController(private val context: Context) {
         registered = false
     }
 
+    fun onUsbIntentReceived(intent: Intent?) {
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            val device = getUsbDeviceExtra(intent)
+            appendLog("Handshake intent received for ${device?.productName ?: device?.deviceName ?: "USB device"}")
+            refreshDevices(inspectGranted = true)
+        }
+    }
+
     fun refreshDevices(inspectGranted: Boolean = true) {
         scope.launch {
             val allUsb = usbManager.deviceList.values.toList()
             val audioDevices = allUsb.filter { isAudioUsbDevice(it) }
-            // If Android exposes USB devices under composite/vendor class without class=1 visible before open,
-            // surface all connected USB devices so user can still grant permission & inspect descriptors!
             val targetList = if (audioDevices.isNotEmpty()) audioDevices else allUsb
 
             val found = targetList.map { device -> buildDeviceInfo(device, inspectGranted) }
             _usbDevices.value = found
             if (allUsb.isEmpty()) {
-                appendLog("USB Host scan: 0 UsbDevice entries in UsbManager (checking AudioManager routes)")
+                appendLog("USB Host scan: 0 UsbDevice entries in UsbManager")
             } else {
                 found.forEach { d ->
                     appendLog(
-                        "USB Host device: ${d.productName} (VID=${hex4(d.vendorId)} PID=${hex4(d.productId)}, ${d.uacVersion}, perm=${d.hasPermission})"
+                        "USB Host: ${d.productName} (VID=${hex4(d.vendorId)} PID=${hex4(d.productId)}, ${d.uacVersion}, perm=${d.hasPermission})"
                     )
                 }
             }
@@ -157,61 +163,79 @@ class UsbDacController(private val context: Context) {
         usbManager.requestPermission(device, pendingIntent)
     }
 
-    fun unlockMaxHardwareGain(deviceName: String) {
+    /**
+     * Unlocks playback Feature Unit hardware gain to MAX (0 dB).
+     * Tries non-destructive EP0 control transfers first so Android's snd-usb-audio driver
+     * stays bound for global audio; only claims interface forcibly if requested.
+     */
+    fun unlockMaxHardwareGain(deviceName: String, allowForceClaim: Boolean = false) {
         scope.launch {
             val device = usbManager.deviceList.values.firstOrNull { it.deviceName == deviceName }
             if (device == null) {
-                appendLog("Unlock aborted: USB device not found in UsbManager")
+                appendLog("Unlock aborted: USB device not found")
                 refreshDevices(inspectGranted = false)
                 return@launch
             }
             if (!usbManager.hasPermission(device)) {
-                appendLog("USB permission required before writing Feature Unit mixer")
+                appendLog("USB permission required before unlocking DAC mixer")
                 requestPermission(deviceName)
                 return@launch
             }
 
             val connection = usbManager.openDevice(device)
             if (connection == null) {
-                appendLog("Failed to open USB connection for ${device.productName ?: device.deviceName}")
+                appendLog("Failed to open USB handle for ${device.productName ?: device.deviceName}")
                 return@launch
             }
 
             try {
                 val parsed = UacDescriptorParser.parse(connection.rawDescriptors)
-                val volumeUnits = parsed.featureUnits.filter { it.supportsVolumeControl }
-                if (volumeUnits.isEmpty()) {
+                val allVolUnits = parsed.featureUnits.filter { it.supportsVolumeControl }
+                val playbackUnits = allVolUnits.filter { it.isPlaybackPath }.ifEmpty { allVolUnits }
+
+                if (playbackUnits.isEmpty()) {
                     appendLog("No UAC Feature Unit volume registers exposed by ${device.productName ?: "DAC"}")
                     refreshDevices(inspectGranted = true)
                     return@launch
                 }
 
                 var unlockedAny = false
-                for (fu in volumeUnits) {
-                    val acIntf = findInterfaceByNumber(device, fu.acInterfaceNumber)
-                    val claimed = if (acIntf != null) connection.claimInterface(acIntf, true) else false
-                    try {
-                        val range = queryFeatureUnitRange(connection, fu, parsed.isUac2)
-                        val maxGain = range.maxGainDb ?: 0.0f
-                        val targetBytes = UacDescriptorParser.dbToRawUacGain(maxGain)
+                var blockedByKernelDriver = false
 
+                for (fu in playbackUnits) {
+                    val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }
+                    val acIntf = findInterfaceByNumber(device, fu.acInterfaceNumber)
+
+                    // Always claim with force=false so Android's snd-usb-audio stays bound (never mutes audio!)
+                    val claimed = if (acIntf != null) connection.claimInterface(acIntf, false) else false
+                    val range = queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
+
+                    try {
                         if (fu.supportsMuteControl) {
                             val unmute = byteArrayOf(0x00)
-                            for (ch in 0..fu.channelCount.coerceAtMost(2)) {
+                            for (ch in channels) {
                                 sendSetCur(connection, fu, FU_MUTE_CONTROL, ch, unmute, parsed.isUac2)
                             }
                         }
 
-                        var wroteMaster = false
-                        for (ch in 0..fu.channelCount.coerceAtMost(2)) {
-                            val res = sendSetCur(connection, fu, FU_VOLUME_CONTROL, ch, targetBytes, parsed.isUac2)
-                            if (res >= 0) {
-                                unlockedAny = true
-                                if (ch == 0) wroteMaster = true
+                        val maxGain = range.maxGainDb
+                        var unitOk = false
+                        if (maxGain != null) {
+                            val targetBytes = UacDescriptorParser.dbToRawUacGain(maxGain)
+                            for (ch in channels) {
+                                val res = sendSetCur(connection, fu, FU_VOLUME_CONTROL, ch, targetBytes, parsed.isUac2)
+                                if (res >= 0) {
+                                    unlockedAny = true
+                                    unitOk = true
+                                } else {
+                                    blockedByKernelDriver = true
+                                }
                             }
+                        } else {
+                            blockedByKernelDriver = true
                         }
                         appendLog(
-                            "FU#${fu.unitId} (${parsed.uacVersion}): min=${range.minGainDb} dB, cur=${range.currentGainDb} dB -> MAX=${maxGain} dB (masterOk=$wroteMaster)"
+                            "FU#${fu.unitId} (${if (fu.isPlaybackPath) "Playback" else "Mixer"}, ch=$channels): cur=${range.currentGainDb} dB, max=$maxGain dB, wrote=$unitOk"
                         )
                     } finally {
                         if (claimed && acIntf != null) {
@@ -220,14 +244,19 @@ class UsbDacController(private val context: Context) {
                     }
                 }
 
+                val statusText = when {
+                    unlockedAny ->
+                        "Hardware DAC mixer unlocked to MAX (0 dB) without breaking Android audio"
+                    blockedByKernelDriver && !allowForceClaim ->
+                        "Android kernel snd-usb-audio holds mixer lock. Use Global 0ms HAL Boost, or tap Force Override (may require replug after)."
+                    else ->
+                        "DAC firmware uses fixed analog gain; use Global 0ms HAL Boost + USB Player."
+                }
+
                 val updated = buildDeviceInfoWithConnection(
                     device = device,
                     connection = connection,
-                    statusOverride = if (unlockedAny) {
-                        "Hardware DAC mixer unlocked to MAX (0 dB ceiling)"
-                    } else {
-                        "DAC rejected control transfer; use Global HAL / System Capture Boost"
-                    },
+                    statusOverride = statusText,
                     unlockedOverride = unlockedAny,
                 )
                 _usbDevices.value = _usbDevices.value.map {
@@ -255,7 +284,7 @@ class UsbDacController(private val context: Context) {
                 featureUnits = emptyList(),
                 supportedSampleRates = emptyList(),
                 maxBitDepth = 16,
-                lastActionStatus = if (hasPerm) "Permission granted" else "Tap Grant USB Access to inspect DAC mixer",
+                lastActionStatus = if (hasPerm) "Permission granted" else "Tap Grant USB Access to handshake with DAC",
                 isHardwareUnlocked = false,
             )
         }
@@ -296,7 +325,8 @@ class UsbDacController(private val context: Context) {
                 val acIntf = findInterfaceByNumber(device, fu.acInterfaceNumber)
                 val claimed = if (acIntf != null) connection.claimInterface(acIntf, false) else false
                 try {
-                    queryFeatureUnitRange(connection, fu, parsed.isUac2)
+                    val channels = fu.volumeChannels.ifEmpty { listOf(0, 1, 2) }
+                    queryFeatureUnitRange(connection, fu, parsed.isUac2, channels)
                 } finally {
                     if (claimed && acIntf != null) {
                         connection.releaseInterface(acIntf)
@@ -305,21 +335,26 @@ class UsbDacController(private val context: Context) {
             }
         }
 
-        val isAtMax = unlockedOverride ?: populatedUnits.any { fu ->
+        val playbackUnits = populatedUnits.filter { it.isPlaybackPath && it.supportsVolumeControl }
+            .ifEmpty { populatedUnits.filter { it.supportsVolumeControl } }
+
+        val isAtMax = unlockedOverride ?: playbackUnits.any { fu ->
             val cur = fu.currentGainDb
             val max = fu.maxGainDb
             cur != null && max != null && cur >= max - 0.5f
         }
 
         val defaultStatus = when {
-            populatedUnits.none { it.supportsVolumeControl } ->
-                "${parsed.uacVersion} detected (no hardware mixer unit; use HAL/Capture Gain)"
+            playbackUnits.isEmpty() ->
+                "${parsed.uacVersion} connected • No USB mixer register (use 0ms HAL Gain)"
             isAtMax ->
-                "${parsed.uacVersion} hardware gain at MAX"
-            else -> {
-                val fu = populatedUnits.firstOrNull { it.currentGainDb != null }
-                "Hardware DAC attenuated (${fu?.currentGainDb} dB / max ${fu?.maxGainDb} dB) — ready to unlock"
+                "${parsed.uacVersion} playback gain at MAX (${playbackUnits.firstOrNull()?.maxGainDb ?: 0.0f} dB)"
+            playbackUnits.firstOrNull()?.currentGainDb != null -> {
+                val fu = playbackUnits.first()
+                "Attenuated at ${fu.currentGainDb} dB (max ${fu.maxGainDb} dB) — tap Unlock Hardware"
             }
+            else ->
+                "${parsed.uacVersion} connected • Kernel driver holds exclusive EP0 lock (tap Unlock or use 0ms HAL Boost)"
         }
 
         return UsbAudioDeviceInfo(
@@ -342,43 +377,47 @@ class UsbDacController(private val context: Context) {
         connection: UsbDeviceConnection,
         fu: UsbFeatureUnitInfo,
         isUac2: Boolean,
+        channels: List<Int>,
     ): UsbFeatureUnitInfo {
-        val wValue = (FU_VOLUME_CONTROL shl 8) or 0
-        val wIndex = (fu.unitId shl 8) or fu.acInterfaceNumber
+        for (ch in channels) {
+            val wValue = (FU_VOLUME_CONTROL shl 8) or ch
+            val wIndex = (fu.unitId shl 8) or fu.acInterfaceNumber
 
-        if (!isUac2) {
-            val curBuf = ByteArray(2)
-            val minBuf = ByteArray(2)
-            val maxBuf = ByteArray(2)
-            val resBuf = ByteArray(2)
+            if (!isUac2) {
+                val curBuf = ByteArray(2)
+                val minBuf = ByteArray(2)
+                val maxBuf = ByteArray(2)
+                val resBuf = ByteArray(2)
 
-            val curOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_CUR, wValue, wIndex, curBuf, 2, 400) == 2
-            val minOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_MIN, wValue, wIndex, minBuf, 2, 400) == 2
-            val maxOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_MAX, wValue, wIndex, maxBuf, 2, 400) == 2
-            val resOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_RES, wValue, wIndex, resBuf, 2, 400) == 2
+                val curOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_CUR, wValue, wIndex, curBuf, 2, 300) == 2
+                val minOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_MIN, wValue, wIndex, minBuf, 2, 300) == 2
+                val maxOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_MAX, wValue, wIndex, maxBuf, 2, 300) == 2
+                val resOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC1_GET_RES, wValue, wIndex, resBuf, 2, 300) == 2
 
-            return fu.copy(
-                currentGainDb = if (curOk) UacDescriptorParser.rawUacGainToDb(curBuf[0], curBuf[1]) else null,
-                minGainDb = if (minOk) UacDescriptorParser.rawUacGainToDb(minBuf[0], minBuf[1]) else null,
-                maxGainDb = if (maxOk) UacDescriptorParser.rawUacGainToDb(maxBuf[0], maxBuf[1]) else null,
-                stepDb = if (resOk) UacDescriptorParser.rawUacGainToDb(resBuf[0], resBuf[1]) else null,
-            )
-        } else {
-            val curBuf = ByteArray(2)
-            val rangeBuf = ByteArray(8)
-            val curOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC2_CUR, wValue, wIndex, curBuf, 2, 400) == 2
-            val rangeLen = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC2_RANGE, wValue, wIndex, rangeBuf, 8, 400)
-            return if (rangeLen >= 8) {
-                fu.copy(
-                    currentGainDb = if (curOk) UacDescriptorParser.rawUacGainToDb(curBuf[0], curBuf[1]) else null,
-                    minGainDb = UacDescriptorParser.rawUacGainToDb(rangeBuf[2], rangeBuf[3]),
-                    maxGainDb = UacDescriptorParser.rawUacGainToDb(rangeBuf[4], rangeBuf[5]),
-                    stepDb = UacDescriptorParser.rawUacGainToDb(rangeBuf[6], rangeBuf[7]),
-                )
+                if (curOk || maxOk) {
+                    return fu.copy(
+                        currentGainDb = if (curOk) UacDescriptorParser.rawUacGainToDb(curBuf[0], curBuf[1]) else null,
+                        minGainDb = if (minOk) UacDescriptorParser.rawUacGainToDb(minBuf[0], minBuf[1]) else null,
+                        maxGainDb = if (maxOk) UacDescriptorParser.rawUacGainToDb(maxBuf[0], maxBuf[1]) else null,
+                        stepDb = if (resOk) UacDescriptorParser.rawUacGainToDb(resBuf[0], resBuf[1]) else null,
+                    )
+                }
             } else {
-                fu.copy(currentGainDb = if (curOk) UacDescriptorParser.rawUacGainToDb(curBuf[0], curBuf[1]) else null)
+                val curBuf = ByteArray(2)
+                val rangeBuf = ByteArray(8)
+                val curOk = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC2_CUR, wValue, wIndex, curBuf, 2, 300) == 2
+                val rangeLen = connection.controlTransfer(REQ_IN_CLASS_INTERFACE, UAC2_RANGE, wValue, wIndex, rangeBuf, 8, 300)
+                if (curOk || rangeLen >= 8) {
+                    return fu.copy(
+                        currentGainDb = if (curOk) UacDescriptorParser.rawUacGainToDb(curBuf[0], curBuf[1]) else null,
+                        minGainDb = if (rangeLen >= 8) UacDescriptorParser.rawUacGainToDb(rangeBuf[2], rangeBuf[3]) else null,
+                        maxGainDb = if (rangeLen >= 8) UacDescriptorParser.rawUacGainToDb(rangeBuf[4], rangeBuf[5]) else null,
+                        stepDb = if (rangeLen >= 8) UacDescriptorParser.rawUacGainToDb(rangeBuf[6], rangeBuf[7]) else null,
+                    )
+                }
             }
         }
+        return fu
     }
 
     private fun sendSetCur(
@@ -399,7 +438,7 @@ class UsbDacController(private val context: Context) {
             wIndex,
             payload,
             payload.size,
-            400,
+            300,
         )
     }
 

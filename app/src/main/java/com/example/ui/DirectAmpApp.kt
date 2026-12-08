@@ -1,8 +1,15 @@
 package com.example.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -16,10 +23,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material3.Icon
@@ -33,7 +42,14 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -49,13 +65,17 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.audio.WebAudioBoostScript
 import com.example.ui.screens.BoostConsoleScreen
+import com.example.ui.screens.BrowserPlayerScreen
 import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.EqualizerScreen
 import com.example.ui.screens.UsbPlayerScreen
 import com.example.ui.theme.CyanSignal
+import kotlinx.coroutines.delay
 
 const val ROUTE_BOOST = "boost_console"
+const val ROUTE_BROWSER = "browser_player"
 const val ROUTE_PLAYER = "usb_player"
 const val ROUTE_EQ = "equalizer"
 const val ROUTE_INSPECTOR = "diagnostics"
@@ -75,6 +95,13 @@ private val NAV_TABS = listOf(
         selectedIcon = Icons.Filled.Bolt,
         unselectedIcon = Icons.Outlined.Bolt,
         testTag = "nav_tab_boost",
+    ),
+    NavTab(
+        route = ROUTE_BROWSER,
+        labelRes = R.string.nav_browser,
+        selectedIcon = Icons.Filled.Public,
+        unselectedIcon = Icons.Outlined.Public,
+        testTag = "nav_tab_browser",
     ),
     NavTab(
         route = ROUTE_PLAYER,
@@ -99,6 +126,7 @@ private val NAV_TABS = listOf(
     ),
 )
 
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun DirectAmpApp(
     viewModel: MainViewModel = viewModel(),
@@ -116,6 +144,87 @@ fun DirectAmpApp(
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val activeSessionCount by viewModel.activeSessionCount.collectAsStateWithLifecycle()
     val activePlaybackStreams by viewModel.activePlaybackStreams.collectAsStateWithLifecycle()
+
+    val latestSettings by rememberUpdatedState(settings)
+    var browserUrl by remember { mutableStateOf("https://m.youtube.com") }
+    var browserProgress by remember { mutableIntStateOf(0) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
+    var hookedMediaCount by remember { mutableIntStateOf(0) }
+
+    val syncWebAudio: (WebView) -> Unit = remember {
+        { wv ->
+            wv.evaluateJavascript(WebAudioBoostScript.buildAttachAndSyncScript(latestSettings)) { result ->
+                val count = result?.toIntOrNull()
+                if (count != null && count >= 0) {
+                    hookedMediaCount = count
+                }
+            }
+        }
+    }
+
+    // Keep a single persistent WebView across tab switches so YouTube/audio keeps playing
+    // while adjusting Gain or 10-Band EQ on other tabs!
+    val browserWebView = remember(context) {
+        WebView(context).apply {
+            this.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    browserProgress = newProgress
+                    if (newProgress == 100 && view != null) {
+                        syncWebAudio(view)
+                    }
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val url = request?.url?.toString() ?: return false
+                    return !(url.startsWith("http://") || url.startsWith("https://"))
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (url != null) browserUrl = url
+                    canGoBack = view?.canGoBack() ?: false
+                    canGoForward = view?.canGoForward() ?: false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (url != null) browserUrl = url
+                    canGoBack = view?.canGoBack() ?: false
+                    canGoForward = view?.canGoForward() ?: false
+                    if (view != null) syncWebAudio(view)
+                }
+            }
+            loadUrl("https://m.youtube.com")
+        }
+    }
+
+    DisposableEffect(browserWebView) {
+        onDispose {
+            browserWebView.stopLoading()
+            browserWebView.destroy()
+        }
+    }
+
+    // Sync Gain/EQ/Limiter changes immediately into the live WebView audio graph
+    LaunchedEffect(settings) {
+        syncWebAudio(browserWebView)
+    }
+
+    // Periodically detect dynamically spawned <video> elements (e.g. YouTube SPA navigation)
+    LaunchedEffect(browserWebView) {
+        while (true) {
+            delay(1800L)
+            syncWebAudio(browserWebView)
+        }
+    }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -242,6 +351,24 @@ fun DirectAmpApp(
                             onRefreshScan = viewModel::refreshRoutesAndUsb,
                             onRequestUsbPermission = viewModel::requestUsbPermission,
                             onUnlockUsbHardware = viewModel::unlockUsbHardwareGain,
+                            onTestAudioOutput = viewModel::playCalibrationTest,
+                        )
+                    }
+                    composable(ROUTE_BROWSER) {
+                        BrowserPlayerScreen(
+                            webView = browserWebView,
+                            currentUrl = browserUrl,
+                            pageProgress = browserProgress,
+                            canGoBack = canGoBack,
+                            canGoForward = canGoForward,
+                            hookedMediaCount = hookedMediaCount,
+                            settings = settings,
+                            onNavigateUrl = { newUrl ->
+                                browserUrl = newUrl
+                                browserWebView.loadUrl(newUrl)
+                            },
+                            onToggleBoost = toggleBoostWithPermissionCheck,
+                            onResyncAudio = { syncWebAudio(browserWebView) },
                         )
                     }
                     composable(ROUTE_PLAYER) {

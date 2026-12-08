@@ -117,8 +117,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         controller.usbController.requestPermission(deviceName)
     }
 
-    fun unlockUsbHardwareGain(deviceName: String) {
-        controller.usbController.unlockMaxHardwareGain(deviceName)
+    fun unlockUsbHardwareGain(deviceName: String, allowForceClaim: Boolean = false) {
+        controller.usbController.unlockMaxHardwareGain(deviceName, allowForceClaim)
+    }
+
+    fun playCalibrationTest() {
+        controller.directPlayer.playCalibrationTest()
     }
 
     fun addAudioTracks(uris: List<Uri>) {

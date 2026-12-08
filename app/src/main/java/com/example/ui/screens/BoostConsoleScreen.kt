@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
@@ -81,7 +82,8 @@ fun BoostConsoleScreen(
     onMediaVolumeChange: (Int) -> Unit,
     onRefreshScan: () -> Unit,
     onRequestUsbPermission: (String) -> Unit,
-    onUnlockUsbHardware: (String) -> Unit,
+    onUnlockUsbHardware: (String, Boolean) -> Unit,
+    onTestAudioOutput: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val activeAccent = when {
@@ -278,11 +280,32 @@ fun BoostConsoleScreen(
                         }
                         StereoPeakMeter(leftLevel = meterL, rightLevel = meterR)
 
-                        Text(
-                            text = dspState.statusDetail,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = activeAccent,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = dspState.statusDetail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = activeAccent,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = onTestAudioOutput,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("test_audio_output_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.size(6.dp))
+                                Text("Test Sound")
+                            }
+                        }
                     }
                 }
 
@@ -347,7 +370,7 @@ fun BoostConsoleScreen(
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
-                                        text = "Plug in Cloud III or your USB-C DAC (enable OTG if needed) and tap Scan USB to unlock its hardware 0 dB mixer.",
+                                        text = "Plug in Cloud III or your USB-C DAC (enable OTG in Android Settings if needed) and tap Scan USB.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -358,7 +381,8 @@ fun BoostConsoleScreen(
                                 UsbDeviceHardwareCard(
                                     device = usb,
                                     onGrantPermission = { onRequestUsbPermission(usb.deviceName) },
-                                    onUnlockHardware = { onUnlockUsbHardware(usb.deviceName) },
+                                    onUnlockSafe = { onUnlockUsbHardware(usb.deviceName, false) },
+                                    onUnlockForce = { onUnlockUsbHardware(usb.deviceName, true) },
                                 )
                             }
                             if (usbDevices.isEmpty()) {
@@ -491,7 +515,8 @@ private fun AudioHalRouteCard(route: OutputRouteInfo) {
 private fun UsbDeviceHardwareCard(
     device: UsbAudioDeviceInfo,
     onGrantPermission: () -> Unit,
-    onUnlockHardware: () -> Unit,
+    onUnlockSafe: () -> Unit,
+    onUnlockForce: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -525,7 +550,8 @@ private fun UsbDeviceHardwareCard(
                 }
             }
 
-            val fuSummary = device.featureUnits.firstOrNull { it.supportsVolumeControl }
+            val fuSummary = device.featureUnits.firstOrNull { it.isPlaybackPath && it.supportsVolumeControl }
+                ?: device.featureUnits.firstOrNull { it.supportsVolumeControl }
             if (fuSummary != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -567,7 +593,7 @@ private fun UsbDeviceHardwareCard(
                 }
             } else {
                 Button(
-                    onClick = onUnlockHardware,
+                    onClick = onUnlockSafe,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
