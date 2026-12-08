@@ -1,0 +1,6 @@
+{
+  "name": "DirectAmp",
+  "description": "Low-latency USB DAC hardware volume unlocker, global HAL audio booster, 10-band EQ, and bit-perfect USB audio player for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

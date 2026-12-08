@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">DirectAmp</string>
+    <string name="app_tagline">USB DAC Unlocker &amp; Zero-Lag Audio Engine</string>
+
+    <string name="nav_boost">Global Boost</string>
+    <string name="nav_player">USB Player</string>
+    <string name="nav_eq">EQ &amp; Limiter</string>
+    <string name="nav_diagnostics">Inspector</string>
+
+    <string name="service_channel_name">DirectAmp Audio Engine</string>
+    <string name="service_channel_desc">Keeps global zero-latency DSP boost and USB DAC playback active</string>
+    <string name="service_notification_title">DirectAmp Engine Active</string>
+    <string name="service_notification_stop">Stop Engine</string>
+
+    <string name="global_bypass_title">Global Volume Lock Bypass</string>
+    <string name="global_bypass_subtitle">Zero-latency HAL pre-gain &amp; anti-clip limiter for all apps</string>
+    <string name="usb_unlock_title">USB DAC Hardware Mixer</string>
+    <string name="usb_unlock_button">Unlock Hardware 0 dB</string>
+    <string name="usb_grant_permission">Grant USB Access</string>
+    <string name="usb_scan_devices">Scan USB</string>
+
+    <string name="player_add_tracks">Add Audio Files</string>
+    <string name="player_bit_perfect">Bit-Perfect USB Mode</string>
+    <string name="player_low_latency">Low-Latency AudioTrack</string>
+    <string name="player_empty_title">No Audio Tracks Loaded</string>
+    <string name="player_empty_subtitle">Pick FLAC, WAV, MP3, or M4A files from your device to play directly through your USB DAC with minimal latency.</string>
+
+    <string name="eq_reset">Reset Flat</string>
+    <string name="eq_limiter_title">True-Peak Anti-Clip Limiter</string>
+</resources>

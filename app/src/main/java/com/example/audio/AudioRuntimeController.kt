@@ -1,0 +1,148 @@
+package com.example.audio
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.audiofx.AudioEffect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import com.example.data.AudioSettings
+import com.example.data.AudioSettingsRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Process-scoped coordinator bridging DataStore settings, Global + Per-Session 0-latency HAL DSP,
+ * USB DAC Hardware Controller, Audio Route Monitor, and Low-Latency USB Direct Player.
+ */
+class AudioRuntimeController private constructor(private val appContext: Context) {
+
+    val settingsRepository = AudioSettingsRepository(appContext)
+    val routeMonitor = AudioRouteMonitor(appContext)
+    val usbController = UsbDacController(appContext)
+    val globalDsp = GlobalDspEngine(sessionId = 0)
+    val directPlayer = UsbDirectPlayer(appContext, routeMonitor)
+
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val externalSessionEngines = ConcurrentHashMap<Int, GlobalDspEngine>()
+    private val _activeSessionCount = MutableStateFlow(0)
+    val activeSessionCount: StateFlow<Int> = _activeSessionCount.asStateFlow()
+
+    private val _activePlaybackStreams = MutableStateFlow(0)
+    val activePlaybackStreams: StateFlow<Int> = _activePlaybackStreams.asStateFlow()
+
+    @Volatile
+    private var latestSettings = AudioSettings()
+
+    private val sessionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
+            val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME) ?: "external app"
+            if (sessionId <= 0 || pkg == appContext.packageName) return
+
+            when (intent.action) {
+                AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    val engine = externalSessionEngines.getOrPut(sessionId) { GlobalDspEngine(sessionId) }
+                    engine.applySettings(latestSettings)
+                    _activeSessionCount.value = externalSessionEngines.size
+                    usbController.appendLog("Attached 0ms HAL DSP to $pkg (session #$sessionId)")
+                }
+
+                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    externalSessionEngines.remove(sessionId)?.releaseEffects()
+                    _activeSessionCount.value = externalSessionEngines.size
+                    usbController.appendLog("Detached HAL DSP from $pkg (session #$sessionId)")
+                }
+            }
+        }
+    }
+
+    private val playbackCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>?) {
+                _activePlaybackStreams.value = configs?.size ?: 0
+            }
+        }
+    } else null
+
+    init {
+        routeMonitor.start()
+        usbController.register()
+        registerSessionListeners()
+
+        scope.launch {
+            settingsRepository.settingsFlow.collectLatest { settings ->
+                latestSettings = settings
+                globalDsp.applySettings(settings)
+                externalSessionEngines.values.forEach { it.applySettings(settings) }
+                directPlayer.updateSettings(settings)
+                syncForegroundService(settings)
+            }
+        }
+    }
+
+    private fun registerSessionListeners() {
+        val filter = IntentFilter().apply {
+            addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+            addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            sessionReceiver,
+            filter,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && playbackCallback != null) {
+            audioManager.registerAudioPlaybackCallback(playbackCallback, Handler(Looper.getMainLooper()))
+            _activePlaybackStreams.value = audioManager.activePlaybackConfigurations.size
+        }
+    }
+
+    private fun syncForegroundService(settings: AudioSettings) {
+        val shouldRun = settings.isGlobalBoostEnabled || directPlayer.state.value.isPlaying
+        val intent = Intent(appContext, AudioEngineService::class.java)
+        if (shouldRun) {
+            intent.action = AudioEngineService.ACTION_START_OR_UPDATE
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            intent.action = AudioEngineService.ACTION_STOP
+            try {
+                appContext.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: AudioRuntimeController? = null
+
+        fun getInstance(context: Context): AudioRuntimeController {
+            return instance ?: synchronized(this) {
+                instance ?: AudioRuntimeController(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}
