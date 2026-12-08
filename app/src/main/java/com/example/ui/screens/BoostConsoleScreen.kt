@@ -382,7 +382,6 @@ fun BoostConsoleScreen(
                                     device = usb,
                                     onGrantPermission = { onRequestUsbPermission(usb.deviceName) },
                                     onUnlockSafe = { onUnlockUsbHardware(usb.deviceName, false) },
-                                    onUnlockForce = { onUnlockUsbHardware(usb.deviceName, true) },
                                 )
                             }
                             if (usbDevices.isEmpty()) {
@@ -516,7 +515,6 @@ private fun UsbDeviceHardwareCard(
     device: UsbAudioDeviceInfo,
     onGrantPermission: () -> Unit,
     onUnlockSafe: () -> Unit,
-    onUnlockForce: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),

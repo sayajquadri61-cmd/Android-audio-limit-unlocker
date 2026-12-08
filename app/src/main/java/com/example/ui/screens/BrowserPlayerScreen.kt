@@ -25,7 +25,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -68,7 +72,8 @@ val DEFAULT_BROWSER_BOOKMARKS = listOf(
 
 @Composable
 fun BrowserPlayerScreen(
-    webView: WebView,
+    webView: WebView?,
+    webViewError: String?,
     currentUrl: String,
     pageProgress: Int,
     canGoBack: Boolean,
@@ -78,13 +83,14 @@ fun BrowserPlayerScreen(
     onNavigateUrl: (String) -> Unit,
     onToggleBoost: (Boolean) -> Unit,
     onResyncAudio: () -> Unit,
+    onRetryInit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
     var urlInput by remember(currentUrl) { mutableStateOf(currentUrl) }
 
-    BackHandler(enabled = canGoBack) {
-        webView.goBack()
+    BackHandler(enabled = canGoBack && webView != null) {
+        webView?.goBack()
     }
 
     val submitUrl: () -> Unit = {
@@ -118,8 +124,8 @@ fun BrowserPlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     IconButton(
-                        onClick = { if (webView.canGoBack()) webView.goBack() },
-                        enabled = canGoBack,
+                        onClick = { if (webView?.canGoBack() == true) webView.goBack() },
+                        enabled = canGoBack && webView != null,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("browser_back_button"),
@@ -131,8 +137,8 @@ fun BrowserPlayerScreen(
                     }
 
                     IconButton(
-                        onClick = { if (webView.canGoForward()) webView.goForward() },
-                        enabled = canGoForward,
+                        onClick = { if (webView?.canGoForward() == true) webView.goForward() },
+                        enabled = canGoForward && webView != null,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("browser_forward_button"),
@@ -170,7 +176,7 @@ fun BrowserPlayerScreen(
                             if (urlInput.trim() != currentUrl) {
                                 submitUrl()
                             } else {
-                                webView.reload()
+                                webView?.reload()
                             }
                         },
                         modifier = Modifier
@@ -270,19 +276,59 @@ fun BrowserPlayerScreen(
             )
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                factory = {
-                    (webView.parent as? ViewGroup)?.removeView(webView)
-                    webView.apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (webView != null) {
+                AndroidView(
+                    factory = {
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        webView.apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (webViewError != null) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Public,
+                        contentDescription = null,
+                        tint = CyanSignal,
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Text(
+                        text = "Built-in browser unavailable",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = webViewError,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onRetryInit,
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanSignal),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("browser_retry_init_button"),
+                    ) {
+                        Text("Retry Browser")
                     }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+                }
+            } else {
+                CircularProgressIndicator(color = CyanSignal)
+            }
         }
     }
 }

@@ -163,66 +163,88 @@ fun DirectAmpApp(
         }
     }
 
-    // Keep a single persistent WebView across tab switches so YouTube/audio keeps playing
-    // while adjusting Gain or 10-Band EQ on other tabs!
-    val browserWebView = remember(context) {
-        WebView(context).apply {
-            this.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    browserProgress = newProgress
-                    if (newProgress == 100 && view != null) {
-                        syncWebAudio(view)
+    var browserActivated by remember { mutableStateOf(false) }
+    var webViewInitRetryToken by remember { mutableIntStateOf(0) }
+    var webViewError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute == ROUTE_BROWSER) {
+            browserActivated = true
+        }
+    }
+
+    // Lazily create a single persistent WebView only after the user opens the Browser tab,
+    // avoiding Chromium GPU/rendernode probing at app launch while keeping playback alive across tab switches.
+    val browserWebView = remember(context, browserActivated, webViewInitRetryToken) {
+        if (!browserActivated) {
+            null
+        } else {
+            runCatching {
+                webViewError = null
+                WebView(context).apply {
+                    this.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
                     }
-                }
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val url = request?.url?.toString() ?: return false
-                    return !(url.startsWith("http://") || url.startsWith("https://"))
-                }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            browserProgress = newProgress
+                            if (newProgress == 100 && view != null) {
+                                syncWebAudio(view)
+                            }
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val url = request?.url?.toString() ?: return false
+                            return !(url.startsWith("http://") || url.startsWith("https://"))
+                        }
 
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    if (url != null) browserUrl = url
-                    canGoBack = view?.canGoBack() ?: false
-                    canGoForward = view?.canGoForward() ?: false
-                }
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            if (url != null) browserUrl = url
+                            canGoBack = view?.canGoBack() ?: false
+                            canGoForward = view?.canGoForward() ?: false
+                        }
 
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (url != null) browserUrl = url
-                    canGoBack = view?.canGoBack() ?: false
-                    canGoForward = view?.canGoForward() ?: false
-                    if (view != null) syncWebAudio(view)
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (url != null) browserUrl = url
+                            canGoBack = view?.canGoBack() ?: false
+                            canGoForward = view?.canGoForward() ?: false
+                            if (view != null) syncWebAudio(view)
+                        }
+                    }
+                    loadUrl(browserUrl)
                 }
+            }.getOrElse { error ->
+                webViewError = error.localizedMessage ?: "WebView unavailable on this device"
+                null
             }
-            loadUrl("https://m.youtube.com")
         }
     }
 
     DisposableEffect(browserWebView) {
         onDispose {
-            browserWebView.stopLoading()
-            browserWebView.destroy()
+            browserWebView?.stopLoading()
+            browserWebView?.destroy()
         }
     }
 
     // Sync Gain/EQ/Limiter changes immediately into the live WebView audio graph
-    LaunchedEffect(settings) {
-        syncWebAudio(browserWebView)
+    LaunchedEffect(settings, browserWebView) {
+        val wv = browserWebView ?: return@LaunchedEffect
+        syncWebAudio(wv)
     }
 
     // Periodically detect dynamically spawned <video> elements (e.g. YouTube SPA navigation)
     LaunchedEffect(browserWebView) {
+        val wv = browserWebView ?: return@LaunchedEffect
         while (true) {
             delay(1800L)
-            syncWebAudio(browserWebView)
+            syncWebAudio(wv)
         }
     }
 
@@ -357,6 +379,7 @@ fun DirectAmpApp(
                     composable(ROUTE_BROWSER) {
                         BrowserPlayerScreen(
                             webView = browserWebView,
+                            webViewError = webViewError,
                             currentUrl = browserUrl,
                             pageProgress = browserProgress,
                             canGoBack = canGoBack,
@@ -365,10 +388,11 @@ fun DirectAmpApp(
                             settings = settings,
                             onNavigateUrl = { newUrl ->
                                 browserUrl = newUrl
-                                browserWebView.loadUrl(newUrl)
+                                browserWebView?.loadUrl(newUrl)
                             },
                             onToggleBoost = toggleBoostWithPermissionCheck,
-                            onResyncAudio = { syncWebAudio(browserWebView) },
+                            onResyncAudio = { browserWebView?.let(syncWebAudio) },
+                            onRetryInit = { webViewInitRetryToken++ },
                         )
                     }
                     composable(ROUTE_PLAYER) {
